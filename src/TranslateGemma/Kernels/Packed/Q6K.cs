@@ -324,7 +324,11 @@ public static unsafe class Q6K
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    public static float DotAvx2(BlockQ6K* x, BlockQ8K* y, int n)
+    public static float DotAvx2(BlockQ6K* x, BlockQ8K* y, int n) =>
+        RuntimeFeature.IsDynamicCodeSupported ? DotAvx2<JitKernelFma>(x, y, n) : DotAvx2<AotKernelFma>(x, y, n);
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static float DotAvx2<TFma>(BlockQ6K* x, BlockQ8K* y, int n) where TFma : struct, IKernelFma
     {
         int nb = n / Qk.SuperBlock;
         Vector256<byte> m3 = Vector256.Create((byte)3);
@@ -393,7 +397,7 @@ public static unsafe class Q6K
 
             sumi = Avx2.Subtract(sumi, q8sclsub);
             Vector256<float> dv = Vector256.Create(d);
-            acc = Fma.IsSupported
+            acc = TFma.Enabled
                 ? Fma.MultiplyAdd(dv, Avx.ConvertToVector256Single(sumi), acc)
                 : Avx.Add(acc, Avx.Multiply(dv, Avx.ConvertToVector256Single(sumi)));
         }
@@ -409,7 +413,11 @@ public static unsafe class Q6K
     /// Scales widen once to a 16-entry s16 zmm and each group pair takes one vpermw.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    public static float DotAvx512(BlockQ6K* x, BlockQ8K* y, int n)
+    public static float DotAvx512(BlockQ6K* x, BlockQ8K* y, int n) =>
+        RuntimeFeature.IsDynamicCodeSupported ? DotAvx512<JitKernelFma>(x, y, n) : DotAvx512<AotKernelFma>(x, y, n);
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static float DotAvx512<TFma>(BlockQ6K* x, BlockQ8K* y, int n) where TFma : struct, IKernelFma
     {
         int nb = n / Qk.SuperBlock;
         Vector256<byte> m3 = Vector256.Create((byte)3);
@@ -465,7 +473,7 @@ public static unsafe class Q6K
             Vector256<int> q8sclsub = Avx2.ShiftLeftLogical(Avx2.MultiplyAddAdjacent(q8sums, scales16), 5);
             sumi = Avx512F.Subtract(sumi, Vector512.Create(q8sclsub, Vector256<int>.Zero));
 
-            acc = Fma.IsSupported
+            acc = TFma.Enabled
                 ? Avx512F.FusedMultiplyAdd(Avx512F.ConvertToVector512Single(sumi), Vector512.Create(d), acc)
                 : Avx512F.Add(acc, Avx512F.Multiply(Avx512F.ConvertToVector512Single(sumi), Vector512.Create(d)));
         }
@@ -485,6 +493,15 @@ public static unsafe class Q6K
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static void DotAvx2x4(BlockQ6K* x, BlockQ8K* y0, BlockQ8K* y1, BlockQ8K* y2, BlockQ8K* y3, int n, float* dst)
+    {
+        if (RuntimeFeature.IsDynamicCodeSupported)
+            DotAvx2x4<JitKernelFma>(x, y0, y1, y2, y3, n, dst);
+        else
+            DotAvx2x4<AotKernelFma>(x, y0, y1, y2, y3, n, dst);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void DotAvx2x4<TFma>(BlockQ6K* x, BlockQ8K* y0, BlockQ8K* y1, BlockQ8K* y2, BlockQ8K* y3, int n, float* dst) where TFma : struct, IKernelFma
     {
         int nb = n / Qk.SuperBlock;
         Vector256<byte> m3 = Vector256.Create((byte)3);
@@ -549,10 +566,10 @@ public static unsafe class Q6K
             sum1 = Avx2.Subtract(sum1, sub1);
             sum2 = Avx2.Subtract(sum2, sub2);
             sum3 = Avx2.Subtract(sum3, sub3);
-            acc0 = MaddScale(acc0, xd * y0[i].D, sum0);
-            acc1 = MaddScale(acc1, xd * y1[i].D, sum1);
-            acc2 = MaddScale(acc2, xd * y2[i].D, sum2);
-            acc3 = MaddScale(acc3, xd * y3[i].D, sum3);
+            acc0 = MaddScale<TFma>(acc0, xd * y0[i].D, sum0);
+            acc1 = MaddScale<TFma>(acc1, xd * y1[i].D, sum1);
+            acc2 = MaddScale<TFma>(acc2, xd * y2[i].D, sum2);
+            acc3 = MaddScale<TFma>(acc3, xd * y3[i].D, sum3);
         }
 
         dst[0] = VecDotQ4K.HorizontalSum(acc0);
@@ -564,6 +581,15 @@ public static unsafe class Q6K
     /// <summary><see cref="DotAvx512"/> against four Q8_K rows sharing one weight decode.</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static void DotAvx512x4(BlockQ6K* x, BlockQ8K* y0, BlockQ8K* y1, BlockQ8K* y2, BlockQ8K* y3, int n, float* dst)
+    {
+        if (RuntimeFeature.IsDynamicCodeSupported)
+            DotAvx512x4<JitKernelFma>(x, y0, y1, y2, y3, n, dst);
+        else
+            DotAvx512x4<AotKernelFma>(x, y0, y1, y2, y3, n, dst);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void DotAvx512x4<TFma>(BlockQ6K* x, BlockQ8K* y0, BlockQ8K* y1, BlockQ8K* y2, BlockQ8K* y3, int n, float* dst) where TFma : struct, IKernelFma
     {
         int nb = n / Qk.SuperBlock;
         Vector256<byte> m3 = Vector256.Create((byte)3);
@@ -618,10 +644,10 @@ public static unsafe class Q6K
             sum1 = Avx512F.Subtract(sum1, Vector512.Create(Avx2.ShiftLeftLogical(Avx2.MultiplyAddAdjacent(Avx.LoadVector256((short*)y1[i].Bsums), scales16), 5), Vector256<int>.Zero));
             sum2 = Avx512F.Subtract(sum2, Vector512.Create(Avx2.ShiftLeftLogical(Avx2.MultiplyAddAdjacent(Avx.LoadVector256((short*)y2[i].Bsums), scales16), 5), Vector256<int>.Zero));
             sum3 = Avx512F.Subtract(sum3, Vector512.Create(Avx2.ShiftLeftLogical(Avx2.MultiplyAddAdjacent(Avx.LoadVector256((short*)y3[i].Bsums), scales16), 5), Vector256<int>.Zero));
-            acc0 = MaddScale512(acc0, xd * y0[i].D, sum0);
-            acc1 = MaddScale512(acc1, xd * y1[i].D, sum1);
-            acc2 = MaddScale512(acc2, xd * y2[i].D, sum2);
-            acc3 = MaddScale512(acc3, xd * y3[i].D, sum3);
+            acc0 = MaddScale512<TFma>(acc0, xd * y0[i].D, sum0);
+            acc1 = MaddScale512<TFma>(acc1, xd * y1[i].D, sum1);
+            acc2 = MaddScale512<TFma>(acc2, xd * y2[i].D, sum2);
+            acc3 = MaddScale512<TFma>(acc3, xd * y3[i].D, sum3);
         }
 
         dst[0] = VecDotQ4K.HorizontalSum(acc0.GetLower() + acc0.GetUpper());
@@ -645,11 +671,12 @@ public static unsafe class Q6K
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector512<float> MaddScale512(Vector512<float> acc, float d, Vector512<int> sumi)
+    private static Vector512<float> MaddScale512<TFma>(Vector512<float> acc, float d, Vector512<int> sumi)
+        where TFma : struct, IKernelFma
     {
         Vector512<float> dv = Vector512.Create(d);
         Vector512<float> v = Avx512F.ConvertToVector512Single(sumi);
-        return Fma.IsSupported ? Avx512F.FusedMultiplyAdd(dv, v, acc) : Avx512F.Add(acc, Avx512F.Multiply(dv, v));
+        return TFma.Enabled ? Avx512F.FusedMultiplyAdd(dv, v, acc) : Avx512F.Add(acc, Avx512F.Multiply(dv, v));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -694,11 +721,12 @@ public static unsafe class Q6K
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector256<float> MaddScale(Vector256<float> acc, float d, Vector256<int> sumi)
+    private static Vector256<float> MaddScale<TFma>(Vector256<float> acc, float d, Vector256<int> sumi)
+        where TFma : struct, IKernelFma
     {
         Vector256<float> dv = Vector256.Create(d);
         Vector256<float> v = Avx.ConvertToVector256Single(sumi);
-        return Fma.IsSupported ? Fma.MultiplyAdd(dv, v, acc) : Avx.Add(acc, Avx.Multiply(dv, v));
+        return TFma.Enabled ? Fma.MultiplyAdd(dv, v, acc) : Avx.Add(acc, Avx.Multiply(dv, v));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

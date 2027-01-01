@@ -232,7 +232,11 @@ public static unsafe class VecDotQ4K
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    public static float DotAvx2(BlockQ4K* x, BlockQ8K* y, int n)
+    public static float DotAvx2(BlockQ4K* x, BlockQ8K* y, int n) =>
+        RuntimeFeature.IsDynamicCodeSupported ? DotAvx2<JitKernelFma>(x, y, n) : DotAvx2<AotKernelFma>(x, y, n);
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static float DotAvx2<TFma>(BlockQ4K* x, BlockQ8K* y, int n) where TFma : struct, IKernelFma
     {
         int nb = n / Qk.SuperBlock;
         uint* utmp = stackalloc uint[4];
@@ -266,7 +270,7 @@ public static unsafe class VecDotQ4K
             sumi = Avx2.Add(sumi, Dot64Avx2(q4 + 64, q8 + 128, scales, m4, 2));
             sumi = Avx2.Add(sumi, Dot64Avx2(q4 + 96, q8 + 192, scales, m4, 3));
 
-            acc = Fma.IsSupported
+            acc = TFma.Enabled
                 ? Fma.MultiplyAdd(Avx.ConvertToVector256Single(sumi), Vector256.Create(d), acc)
                 : Avx.Add(acc, Avx.Multiply(Avx.ConvertToVector256Single(sumi), Vector256.Create(d)));
         }
@@ -283,7 +287,11 @@ public static unsafe class VecDotQ4K
     /// unaligned ymm loads and the per-sub scales come from one vpermw each.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    public static float DotAvx512(BlockQ4K* x, BlockQ8K* y, int n)
+    public static float DotAvx512(BlockQ4K* x, BlockQ8K* y, int n) =>
+        RuntimeFeature.IsDynamicCodeSupported ? DotAvx512<JitKernelFma>(x, y, n) : DotAvx512<AotKernelFma>(x, y, n);
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static float DotAvx512<TFma>(BlockQ4K* x, BlockQ8K* y, int n) where TFma : struct, IKernelFma
     {
         int nb = n / Qk.SuperBlock;
         uint* utmp = stackalloc uint[4];
@@ -316,7 +324,7 @@ public static unsafe class VecDotQ4K
             sumi = Avx512F.Add(sumi, Dot128Avx512(q4, q8, scv, m4, 0));
             sumi = Avx512F.Add(sumi, Dot128Avx512(q4 + 64, q8 + 128, scv, m4, 1));
 
-            acc = Fma.IsSupported
+            acc = TFma.Enabled
                 ? Avx512F.FusedMultiplyAdd(Avx512F.ConvertToVector512Single(sumi), Vector512.Create(d), acc)
                 : Avx512F.Add(acc, Avx512F.Multiply(Avx512F.ConvertToVector512Single(sumi), Vector512.Create(d)));
         }

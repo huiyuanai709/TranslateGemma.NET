@@ -11,8 +11,8 @@ namespace TranslateGemma.Kernels.Packed;
 /// Setting HYMT2SHARP_FORCE_PORTABLE=1 skips the hardware paths so the
 /// Vector&lt;T&gt; tier can be exercised everywhere; on ARM64 it is the tier
 /// below AdvSimd rather than the only option.
-/// Use these to pick a kernel, not inside one: Native AOT re-reads <see cref="ForcePortable"/> through a
-/// call, which spills every vector register. Kernels test <c>Fma.IsSupported</c> and the like directly.
+/// Packed kernels choose FMA through <see cref="IKernelFma"/>. The JIT reads
+/// <see cref="UseFma"/>; Native AOT reads <c>Fma.IsSupported</c>.
 /// </summary>
 public static class Simd
 {
