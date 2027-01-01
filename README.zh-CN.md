@@ -15,6 +15,7 @@
 - 提示前缀缓存：已加载的翻译器最多为四个语言对保留算过的指令提示，同一语言对的后续调用只计算源文本，输出与完整预填充一致。把 `TranslatorOptions.PromptCacheEntries` 设为 0 可关闭复用
 - 流式翻译：`TranslateStream` 在 token 到达时给出已解码文本。未完成的 UTF-8 序列会留在缓冲区里，各段拼接后与 `Translate` 相同
 - 磁盘面板缓存：重排后的 Q4_K 和 Q6_K 面板写入一次，下次加载直接映射。默认目录在模型缓存旁边。把 `TranslatorOptions.EnablePanelCache` 设为 false 则只在内存中重排
+- 在 AVX-512 VNNI 上，权重面板就绪后会丢弃该张量原来的量化页。GGUF 仍保持映射。词嵌入查找继续读取 `token_embd.weight`；解码仍要读 GGUF 行的路径会保留这些页
 - 每个翻译器拥有自己的矩阵乘暂存，`Dispose` 时释放。滑动窗口层只保留 1024 个 token 的 K/V 环形缓存，预填充工作缓冲按提示长度增长，而不是按完整上下文预分配
 - Gemma 3 4B 解码器：缩放词嵌入、RMSNorm、Q/K RMSNorm、缓存的 RoPE 表和 SIMD 旋转、按提示 token 并行的分组查询注意力和其他逐 token 预填充步骤、滑动窗口层、GeGLU
 - 从 GGUF 词表加载的 SentencePiece 分词

@@ -37,6 +37,7 @@ internal static unsafe class PanelCache
             mmf = null;
             view = null;
             acquired = false;
+            PackedMatMul.ReleaseUnusedSourcePages(file);
             return true;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or TranslateGemmaException)
@@ -64,6 +65,7 @@ internal static unsafe class PanelCache
             if (PackedMatMul.CanPack(tensor))
                 PackedMatMul.EnsurePanel(file, tensor);
         }
+        PackedMatMul.ReleaseUnusedSourcePages(file);
         try
         {
             Write(file, cachePath);

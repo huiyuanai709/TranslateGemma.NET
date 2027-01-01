@@ -15,6 +15,7 @@ Implemented:
 - Prompt prefix cache: a warm translator keeps the evaluated instruction prompt for up to four language pairs, so a later call with the same pair only evaluates the source text. Output matches a full prefill. Set `TranslatorOptions.PromptCacheEntries` to 0 to turn reuse off
 - Streaming translation: `TranslateStream` yields decoded text as tokens arrive. Incomplete UTF-8 sequences stay buffered, and the concatenated chunks equal `Translate`
 - On-disk panel cache: repacked Q4_K and Q6_K panels are written once and mapped on the next load. The default directory is beside the model cache. Set `TranslatorOptions.EnablePanelCache` to false to pack in memory only
+- On AVX-512 VNNI, the original quantized pages of a packed weight are discarded after its panel is ready. The GGUF stays mapped. Embedding lookup still reads `token_embd.weight`, and tiers whose decode still reads GGUF rows keep those pages
 - Each translator owns its matmul scratch, and `Dispose` frees it. Sliding-window layers keep a 1024-token K/V ring, and prefill work buffers grow to the prompt length instead of the full context
 - Gemma 3 4B decoder: scaled embeddings, RMSNorm, Q/K RMSNorm, cached RoPE tables with SIMD apply, grouped-query attention and the other per-token prefill steps parallel across prompt tokens, sliding-window layers, GeGLU
 - SentencePiece tokenizer from the GGUF vocabulary

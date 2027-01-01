@@ -29,6 +29,9 @@ internal sealed class GgufTensor
     /// <summary>Repacked copy for the panel kernels, created on first use and freed with the file.</summary>
     public PackedPanel? Panel { get; set; }
 
+    /// <summary>True after the original quantized pages were discarded. The mapping itself stays valid.</summary>
+    public bool SourcePagesReleased { get; set; }
+
     /// <summary>Innermost dimension (ggml ne[0]).</summary>
     public int RowsWidth => checked((int)Dimensions[0]);
 
@@ -41,6 +44,7 @@ internal sealed unsafe class GgufFile : IDisposable
 {
     readonly MemoryMappedFile _mmf;
     readonly MemoryMappedViewAccessor _view;
+    readonly FileStream _stream;
     readonly byte* _ptr;
     bool _disposed;
 
@@ -56,12 +60,13 @@ internal sealed unsafe class GgufFile : IDisposable
     MemoryMappedViewAccessor? _panelView;
     bool _panelPointer;
 
-    GgufFile(MemoryMappedFile mmf, MemoryMappedViewAccessor view, byte* ptr, int version,
+    GgufFile(MemoryMappedFile mmf, MemoryMappedViewAccessor view, FileStream stream, byte* ptr, int version,
         Dictionary<string, object> metadata, Dictionary<string, GgufTensor> tensors, long dataOffset,
         string path, long fileLength, long lastWriteTicks)
     {
         _mmf = mmf;
         _view = view;
+        _stream = stream;
         _ptr = ptr;
         Version = version;
         Metadata = metadata;
@@ -80,15 +85,18 @@ internal sealed unsafe class GgufFile : IDisposable
 
         MemoryMappedFile mmf = MemoryMappedFile.CreateFromFile(path, FileMode.Open, mapName: null, capacity: 0, MemoryMappedFileAccess.Read);
         MemoryMappedViewAccessor view = mmf.CreateViewAccessor(0, 0, MemoryMappedFileAccess.Read);
+        FileStream? stream = null;
         byte* ptr = null;
         view.SafeMemoryMappedViewHandle.AcquirePointer(ref ptr);
         ptr += view.PointerOffset;
         try
         {
-            return Parse(mmf, view, ptr, info);
+            stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            return Parse(mmf, view, stream, ptr, info);
         }
         catch
         {
+            stream?.Dispose();
             view.SafeMemoryMappedViewHandle.ReleasePointer();
             view.Dispose();
             mmf.Dispose();
@@ -96,7 +104,7 @@ internal sealed unsafe class GgufFile : IDisposable
         }
     }
 
-    static GgufFile Parse(MemoryMappedFile mmf, MemoryMappedViewAccessor view, byte* ptr, FileInfo info)
+    static GgufFile Parse(MemoryMappedFile mmf, MemoryMappedViewAccessor view, FileStream stream, byte* ptr, FileInfo info)
     {
         long fileLength = info.Length;
         var reader = new Cursor(ptr, fileLength);
@@ -155,7 +163,7 @@ internal sealed unsafe class GgufFile : IDisposable
             };
         }
 
-        return new GgufFile(mmf, view, ptr, version, metadata, tensors, dataOffset,
+        return new GgufFile(mmf, view, stream, ptr, version, metadata, tensors, dataOffset,
             info.FullName, info.Length, info.LastWriteTimeUtc.Ticks);
     }
 
@@ -168,6 +176,21 @@ internal sealed unsafe class GgufFile : IDisposable
     }
 
     public byte* Data(GgufTensor tensor) => _ptr + tensor.DataOffset;
+
+    /// <summary>
+    /// Discards the interior pages of <paramref name="tensor"/>. The file stays mapped, so a later read
+    /// faults the bytes back in instead of crashing.
+    /// </summary>
+    public bool ReleaseSourcePages(GgufTensor tensor)
+    {
+        if (tensor.SourcePagesReleased) return true;
+        if (!MappedPages.Discard(_stream.SafeFileHandle, tensor.DataOffset, Data(tensor), tensor.ByteLength)) return false;
+        tensor.SourcePagesReleased = true;
+        return true;
+    }
+
+    /// <summary>Linux residency check for tests. Other systems report resident.</summary>
+    public bool SourcePagesResident(GgufTensor tensor) => MappedPages.AnyInteriorPageResident(Data(tensor), tensor.ByteLength);
 
     public string GetString(string key, string fallback = "")
         => Metadata.TryGetValue(key, out object? value) && value is string s ? s : fallback;
@@ -239,6 +262,7 @@ internal sealed unsafe class GgufFile : IDisposable
         _view.SafeMemoryMappedViewHandle.ReleasePointer();
         _view.Dispose();
         _mmf.Dispose();
+        _stream.Dispose();
         if (_panelPointer)
         {
             _panelView!.SafeMemoryMappedViewHandle.ReleasePointer();
