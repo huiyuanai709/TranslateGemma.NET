@@ -10,6 +10,12 @@ public sealed class TranslatorOptions
 
     /// <summary>Maximum generated tokens. Default 512.</summary>
     public int MaxNewTokens { get; set; } = 512;
+
+    /// <summary>
+    /// Language pairs whose evaluated instruction prompt stays in memory, about 20 MB each. Repeated calls
+    /// for a kept pair only evaluate the source text, with identical output. Default 4; 0 turns reuse off.
+    /// </summary>
+    public int PromptCacheEntries { get; set; } = 4;
 }
 
 /// <summary>Loads TranslateGemma 4B and translates text locally.</summary>
@@ -35,7 +41,7 @@ public sealed class Translator : IDisposable
     {
         options ??= new TranslatorOptions();
         string path = modelPath ?? ModelStore.Ensure(ModelStore.DefaultFileName, progress);
-        Gemma3Model model = Gemma3Model.Load(path, options.MaxContext);
+        Gemma3Model model = Gemma3Model.Load(path, options.MaxContext, options.PromptCacheEntries);
         return new Translator(model, options) { ModelPath = path };
     }
 
@@ -45,7 +51,10 @@ public sealed class Translator : IDisposable
         if (text is null) throw new ArgumentNullException(nameof(text));
         string prompt = ChatTemplate.RenderTextTranslation(sourceLanguage, targetLanguage, text);
         List<int> tokens = _model.Tokenizer.Encode(prompt, addBos: true);
-        List<int> generated = _model.Generate(tokens, _options.MaxNewTokens, cancellationToken);
+        // Tokens can merge across the end of the instructions, so only the part both encodings share is reusable.
+        List<int> instructions = _model.Tokenizer.Encode(ChatTemplate.RenderInstructions(sourceLanguage, targetLanguage), addBos: true);
+        int sharedPrefix = PromptCache.CommonPrefix(instructions, tokens, tokens.Count);
+        List<int> generated = _model.Generate(tokens, _options.MaxNewTokens, cancellationToken, sharedPrefix);
         return _model.Tokenizer.Decode(generated, skipSpecial: true).Trim();
     }
 

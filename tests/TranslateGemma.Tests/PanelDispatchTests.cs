@@ -180,38 +180,12 @@ public sealed unsafe class PanelDispatchTests : IDisposable
         var random = new Random(seed);
         GgufWriter.Write(path, new Dictionary<string, object> { ["general.architecture"] = "gemma3" },
         [
-            new("q4", (uint)GgmlType.Q4_K, [K, 72], Q4(random, 72, max: false)),
-            new("q6", (uint)GgmlType.Q6_K, [K, 80], Q6(random, 80, max: false)),
-            new("q4.max", (uint)GgmlType.Q4_K, [K, 64], Q4(random, 64, max: true)),
-            new("q4.odd", (uint)GgmlType.Q4_K, [K, 67], Q4(random, 67, max: false)),
-            new("q6.max", (uint)GgmlType.Q6_K, [K, 64], Q6(random, 64, max: true)),
+            new("q4", (uint)GgmlType.Q4_K, [K, 72], SyntheticWeights.Q4(random, K, 72, max: false)),
+            new("q6", (uint)GgmlType.Q6_K, [K, 80], SyntheticWeights.Q6(random, K, 80, max: false)),
+            new("q4.max", (uint)GgmlType.Q4_K, [K, 64], SyntheticWeights.Q4(random, K, 64, max: true)),
+            new("q4.odd", (uint)GgmlType.Q4_K, [K, 67], SyntheticWeights.Q4(random, K, 67, max: false)),
+            new("q6.max", (uint)GgmlType.Q6_K, [K, 64], SyntheticWeights.Q6(random, K, 64, max: true)),
         ]);
-    }
-
-    static byte[] Q4(Random random, int rows, bool max)
-    {
-        byte[] data = new byte[rows * (K / Qk.SuperBlock) * sizeof(BlockQ4K)];
-        random.NextBytes(data);
-        if (max) data.AsSpan().Fill(0xFF);
-        foreach (ref BlockQ4K block in MemoryMarshal.Cast<byte, BlockQ4K>(data))
-        {
-            block.D = HalfBits.FromSingle(0.001f + random.NextSingle() * 0.01f);
-            block.Dmin = HalfBits.FromSingle(random.NextSingle() * 0.01f);
-        }
-        return data;
-    }
-
-    static byte[] Q6(Random random, int rows, bool max)
-    {
-        byte[] data = new byte[rows * (K / Qk.SuperBlock) * sizeof(BlockQ6K)];
-        random.NextBytes(data);
-        if (max) data.AsSpan().Fill(0xFF);
-        foreach (ref BlockQ6K block in MemoryMarshal.Cast<byte, BlockQ6K>(data))
-        {
-            block.D = HalfBits.FromSingle(0.0001f + random.NextSingle() * 0.001f);
-            for (int i = 0; max && i < 16; i++) block.Scales[i] = i % 3 == 0 ? (sbyte)-128 : (sbyte)127;
-        }
-        return data;
     }
 }
 

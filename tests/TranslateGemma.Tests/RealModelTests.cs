@@ -1,4 +1,5 @@
 using TranslateGemma.Gguf;
+using TranslateGemma.Model;
 using TranslateGemma.Tokenizer;
 
 namespace TranslateGemma.Tests;
@@ -7,6 +8,7 @@ namespace TranslateGemma.Tests;
 /// Checks against the real Q4_K_M checkpoint when TRANSLATEGEMMA_TEST_MODEL points at it.
 /// CI does not download the multi-gigabyte file, so these tests skip in that case.
 /// </summary>
+[Collection(NativeKernelCollection.Name)]
 public class RealModelTests
 {
     static string? ModelPath()
@@ -69,5 +71,56 @@ public class RealModelTests
         string decoded = tokenizer.Decode(ids, skipSpecial: false);
         Assert.Contains("Hello", decoded);
         Assert.Contains("<start_of_turn>", decoded);
+    }
+
+    [Fact]
+    public void Real_Greedy_Translations_Are_Unchanged_With_And_Without_Prompt_Reuse()
+    {
+        string? path = ModelPath();
+        if (path is null) return;
+
+        (string To, string Text, string Expected)[] cases =
+        [
+            ("de", "The workshop opens at eight.", "Die Veranstaltung beginnt um 8 Uhr."),
+            ("zh-Hans", "Good morning.", "早上好。"),
+            ("fr", "Please close the door.", "Veuillez fermer la porte, s'il vous plaît."),
+        ];
+        using Translator translator = Translator.Load(path, new TranslatorOptions { MaxContext = 256, MaxNewTokens = 64 });
+        for (int round = 0; round < 2; round++)
+            foreach (var (to, text, expected) in cases)
+                Assert.Equal(expected, translator.Translate(text, "en", to));
+    }
+
+    [Fact]
+    public void Real_Cached_Prefix_Logits_Match_Full_Prefill_Exactly()
+    {
+        string? path = ModelPath();
+        if (path is null) return;
+
+        using Gemma3Model model = Gemma3Model.Load(path, 256, promptCacheEntries: 4);
+        List<int> Encode(string to, string text) => model.Tokenizer.Encode(ChatTemplate.RenderTextTranslation("en", to, text), addBos: true);
+        var calls = (List<(List<int> Prompt, int Shared)>)[];
+        foreach (string text in (string[])["Good morning.", "The train to Zurich leaves from platform 4 at 10:35.", "No."])
+            foreach (string to in (string[])["de", "fr"])
+            {
+                int shared = PromptCache.CommonPrefix(model.Tokenizer.Encode(ChatTemplate.RenderInstructions("en", to), addBos: true), Encode(to, text), 256);
+                calls.Add((Encode(to, text), shared));
+            }
+
+        var logits = new List<float[]>();
+        foreach (var (prompt, shared) in calls)
+        {
+            model.Generate(prompt, 1, default, shared);
+            logits.Add(model.Logits.ToArray());
+        }
+        Assert.True(model.ReusedPromptTokens > 60);
+
+        for (int i = 0; i < calls.Count; i++)
+        {
+            model.ClearPromptCache();
+            model.Generate(calls[i].Prompt, 1, default);
+            Assert.Equal(0, model.ReusedPromptTokens);
+            Assert.Equal(model.Logits.ToArray(), logits[i]);
+        }
     }
 }
