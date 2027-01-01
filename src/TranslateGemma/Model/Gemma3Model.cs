@@ -381,6 +381,9 @@ internal sealed class Gemma3Model : IDisposable
         _hiddenBatch.AsSpan((m - 1) * hidden, hidden).CopyTo(_hidden);
         SimdOps.RmsNorm(_hidden, _outputNorm, _normed, _cfg.RmsEps);
         QuantMatMul.Mul(_file, _embedding, _normed, 1, _logits);
+        // Packing walks the GGUF in layer order, and a later tensor can fault an earlier
+        // discarded range back in. Sweep again once every panel for this prefill exists.
+        PackedMatMul.ReleaseUnusedSourcePages(_file);
     }
 
     void EnsureBatch(int rows)

@@ -183,8 +183,10 @@ internal sealed unsafe class GgufFile : IDisposable
     /// </summary>
     public bool ReleaseSourcePages(GgufTensor tensor)
     {
-        if (tensor.SourcePagesReleased) return true;
-        if (!MappedPages.Discard(_stream.SafeFileHandle, tensor.DataOffset, Data(tensor), tensor.ByteLength)) return false;
+        // A later pack can fault a discarded range back in, so a sweep has to be able
+        // to discard the same tensor again.
+        if (!MappedPages.Discard(_stream.SafeFileHandle, tensor.DataOffset, Data(tensor), tensor.ByteLength))
+            return tensor.SourcePagesReleased;
         tensor.SourcePagesReleased = true;
         return true;
     }
