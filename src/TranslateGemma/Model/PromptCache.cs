@@ -28,13 +28,21 @@ internal sealed class PromptCache(int capacity)
         if (capacity > 0) _live = Take(prompt, length);
     }
 
+    /// <summary>Drops the live prefix after a sliding window has overwritten its earliest rows.</summary>
+    public void DropLive() => _live = [];
+
     /// <summary>
     /// Finds the longest usable prefix of at most <paramref name="limit"/> tokens.
     /// <paramref name="saved"/> is null when the rows are already in the K/V cache.
     /// </summary>
-    public int Match(IReadOnlyList<int> prompt, int limit, out float[]? saved)
+    public int Match(IReadOnlyList<int> prompt, int limit, out float[]? saved) =>
+        Match(prompt, limit, out saved, out _);
+
+    /// <summary>Same as <see cref="Match(IReadOnlyList{int}, int, out float[])"/> and also returns the stored snapshot length.</summary>
+    public int Match(IReadOnlyList<int> prompt, int limit, out float[]? saved, out int stored)
     {
         saved = null;
+        stored = 0;
         if (capacity <= 0 || limit <= 0) return 0;
         int live = CommonPrefix(_live, prompt, limit);
         int best = 0, index = -1;
@@ -54,6 +62,7 @@ internal sealed class PromptCache(int capacity)
         }
         if (best <= live) return live;
         saved = entry.Data;
+        stored = entry.Tokens.Length;
         return best;
     }
 

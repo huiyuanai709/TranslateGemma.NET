@@ -1,4 +1,5 @@
 using TranslateGemma.Model;
+using TranslateGemma.Tokenizer;
 
 namespace TranslateGemma;
 
@@ -16,6 +17,18 @@ public sealed class TranslatorOptions
     /// for a kept pair only evaluate the source text, with identical output. Default 4; 0 turns reuse off.
     /// </summary>
     public int PromptCacheEntries { get; set; } = 4;
+
+    /// <summary>
+    /// Keep repacked weight panels on disk so the next load can map them instead of packing again.
+    /// Default true. The cache lives under the user cache directory unless <see cref="PanelCachePath"/> is set.
+    /// </summary>
+    public bool EnablePanelCache { get; set; } = true;
+
+    /// <summary>
+    /// Panel cache file or directory. A directory receives one file per model identity and CPU layout.
+    /// Null uses <see cref="ModelStore.PanelCacheDirectory"/>.
+    /// </summary>
+    public string? PanelCachePath { get; set; }
 }
 
 /// <summary>Loads TranslateGemma 4B and translates text locally.</summary>
@@ -41,7 +54,8 @@ public sealed class Translator : IDisposable
     {
         options ??= new TranslatorOptions();
         string path = modelPath ?? ModelStore.Ensure(ModelStore.DefaultFileName, progress);
-        Gemma3Model model = Gemma3Model.Load(path, options.MaxContext, options.PromptCacheEntries);
+        string? panelCache = options.EnablePanelCache ? ResolvePanelCache(path, options.PanelCachePath) : null;
+        Gemma3Model model = Gemma3Model.Load(path, options.MaxContext, options.PromptCacheEntries, panelCache);
         return new Translator(model, options) { ModelPath = path };
     }
 
@@ -58,6 +72,38 @@ public sealed class Translator : IDisposable
         return _model.Tokenizer.Decode(generated, skipSpecial: true).Trim();
     }
 
+    /// <summary>
+    /// Translates <paramref name="text"/> and yields decoded text as soon as each piece is stable.
+    /// Concatenating the chunks gives the same string as <see cref="Translate"/>.
+    /// </summary>
+    public IEnumerable<string> TranslateStream(string text, string sourceLanguage, string targetLanguage, CancellationToken cancellationToken = default)
+    {
+        if (text is null) throw new ArgumentNullException(nameof(text));
+        string prompt = ChatTemplate.RenderTextTranslation(sourceLanguage, targetLanguage, text);
+        List<int> tokens = _model.Tokenizer.Encode(prompt, addBos: true);
+        List<int> instructions = _model.Tokenizer.Encode(ChatTemplate.RenderInstructions(sourceLanguage, targetLanguage), addBos: true);
+        int sharedPrefix = PromptCache.CommonPrefix(instructions, tokens, tokens.Count);
+        var delta = new Utf8Delta();
+        foreach (int id in _model.GenerateStream(tokens, _options.MaxNewTokens, cancellationToken, sharedPrefix))
+        {
+            string? piece = delta.Push(_model.Tokenizer, id);
+            if (piece is not null) yield return piece;
+        }
+        string? tail = delta.Finish();
+        if (tail is not null) yield return tail;
+    }
+
     /// <inheritdoc />
     public void Dispose() => _model.Dispose();
+
+    static string ResolvePanelCache(string modelPath, string? configured)
+    {
+        var info = new FileInfo(modelPath);
+        string name = $"{info.Name}.{info.Length}.{info.LastWriteTimeUtc.Ticks:x}.panels";
+        if (string.IsNullOrWhiteSpace(configured))
+            return Path.Combine(ModelStore.PanelCacheDirectory, name);
+        if (Directory.Exists(configured) || configured.EndsWith(Path.DirectorySeparatorChar) || configured.EndsWith(Path.AltDirectorySeparatorChar))
+            return Path.Combine(configured, name);
+        return configured;
+    }
 }

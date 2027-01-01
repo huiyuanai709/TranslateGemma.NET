@@ -189,7 +189,7 @@ public sealed unsafe class PanelDispatchTests : IDisposable
     }
 }
 
-/// <summary>The packed kernels share static activation buffers, so tests that use them run one at a time.</summary>
+/// <summary>Kernel tests share process-wide worker threads, so they run one at a time.</summary>
 [CollectionDefinition(Name)]
 public sealed class NativeKernelCollection
 {

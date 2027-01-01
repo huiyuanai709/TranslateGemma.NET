@@ -9,11 +9,6 @@ namespace TranslateGemma.Kernels;
 /// </summary>
 internal static unsafe class QuantMatMul
 {
-    [ThreadStatic] static float[]? _scratch;
-    static sbyte[]? _q8;
-    static float[]? _q8Scales;
-    static int[]? _q8Sums;
-
     /// <summary>
     /// y[m, n] = x[m, k] * W^T, where W is stored as n rows of length k (ggml ne = [k, n]).
     /// </summary>
@@ -27,6 +22,7 @@ internal static unsafe class QuantMatMul
         byte* data = file.Data(weight);
         long rowBytes = GgmlQuant.ByteLength(weight.Type, k);
         GgmlType type = weight.Type;
+        MatMulScratch scratch = MatMulScratch.Current;
 
         fixed (float* xp = x)
         fixed (float* yp = y)
@@ -39,21 +35,22 @@ internal static unsafe class QuantMatMul
         if (vnni)
         {
             int blocks = k / GgmlQuant.QkK;
-            if (_q8 is null || _q8.Length < k) _q8 = new sbyte[k];
-            if (_q8Scales is null || _q8Scales.Length < blocks) _q8Scales = new float[blocks];
-            if (_q8Sums is null || _q8Sums.Length < blocks * 8) _q8Sums = new int[blocks * 8];
+            scratch.EnsureQ8(k, blocks);
             fixed (float* xp = x)
-            fixed (sbyte* qp = _q8)
-            fixed (float* sp = _q8Scales)
-            fixed (int* bp = _q8Sums)
+            fixed (sbyte* qp = scratch.Q8)
+            fixed (float* sp = scratch.Q8Scales)
+            fixed (int* bp = scratch.Q8Sums)
                 QuantDot.QuantizeQ8K(xp, k, qp, sp, bp);
         }
 
+        sbyte[]? q8 = vnni ? scratch.Q8 : null;
+        float[]? scales = vnni ? scratch.Q8Scales : null;
+        int[]? sums = vnni ? scratch.Q8Sums : null;
         fixed (float* xp = x)
         fixed (float* yp = y)
-        fixed (sbyte* qp = _q8)
-        fixed (float* sp = _q8Scales)
-        fixed (int* bp = _q8Sums)
+        fixed (sbyte* qp = q8)
+        fixed (float* sp = scales)
+        fixed (int* bp = sums)
         {
             nint xAddr = (nint)xp;
             nint yAddr = (nint)yp;
@@ -64,7 +61,7 @@ internal static unsafe class QuantMatMul
             int workers = n >= 64 ? Math.Min(RowWorkers.Count, n) : 1;
             if (workers == 1)
             {
-                MulRange(type, (byte*)dataAddr, rowBytes, (float*)xAddr, (float*)yAddr, m, k, n, 0, n, vnni, (sbyte*)qAddr, (float*)sAddr, (int*)bAddr);
+                MulRange(scratch, 0, type, (byte*)dataAddr, rowBytes, (float*)xAddr, (float*)yAddr, m, k, n, 0, n, vnni, (sbyte*)qAddr, (float*)sAddr, (int*)bAddr);
                 return;
             }
 
@@ -72,7 +69,7 @@ internal static unsafe class QuantMatMul
             {
                 int start = (int)((long)worker * n / workers);
                 int end = (int)((long)(worker + 1) * n / workers);
-                MulRange(type, (byte*)dataAddr, rowBytes, (float*)xAddr, (float*)yAddr, m, k, n, start, end, vnni, (sbyte*)qAddr, (float*)sAddr, (int*)bAddr);
+                MulRange(scratch, worker, type, (byte*)dataAddr, rowBytes, (float*)xAddr, (float*)yAddr, m, k, n, start, end, vnni, (sbyte*)qAddr, (float*)sAddr, (int*)bAddr);
             });
         }
     }
@@ -105,7 +102,7 @@ internal static unsafe class QuantMatMul
         if (w2 is not null) Mul(file, w2, x, m, y2);
     }
 
-    static void MulRange(GgmlType type, byte* data, long rowBytes, float* x, float* y, int m, int k, int n, int start, int end, bool vnni, sbyte* q8, float* scales, int* groupSums)
+    static void MulRange(MatMulScratch owner, int worker, GgmlType type, byte* data, long rowBytes, float* x, float* y, int m, int k, int n, int start, int end, bool vnni, sbyte* q8, float* scales, int* groupSums)
     {
         if (m == 1)
         {
@@ -124,9 +121,7 @@ internal static unsafe class QuantMatMul
             return;
         }
 
-        float[] scratch = _scratch ??= new float[Gemm.Panel * 10240];
-        if (scratch.Length < Gemm.Panel * k)
-            _scratch = scratch = new float[Gemm.Panel * k];
+        float[] scratch = owner.Dequant(worker, Gemm.Panel * Math.Max(k, 10240));
 
         fixed (float* wp = scratch)
         {

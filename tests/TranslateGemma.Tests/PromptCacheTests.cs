@@ -91,10 +91,12 @@ public sealed class PrefixReuseTests : IDisposable
         using Gemma3Model cached = Gemma3Model.Load(_path, 96, promptCacheEntries: 2);
         // Three instruction prefixes against two entries: live rows, saved rows, eviction and misses.
         // Every pair shares two tokens, and the last two prompt tokens are always evaluated.
+        // These prompts are longer than the tiny model's sliding window, so a repeated prompt
+        // restores the saved instruction prefix instead of the live rows generation already overwrote.
         (int Pair, int Body, int Length, int Reused)[] calls =
         [
             (0, 1, 5, 0), (0, 2, 1, Shared - 1), (1, 1, 9, 2), (0, 3, 20, Shared), (2, 1, 2, 2),
-            (1, 2, 3, 2), (1, 2, 3, Shared + 1), (0, 1, 5, 2), (2, 4, 30, 2),
+            (1, 2, 3, 2), (1, 2, 3, Shared), (0, 1, 5, 2), (2, 4, 30, 2),
         ];
         foreach (var (pair, body, length, reused) in calls)
         {

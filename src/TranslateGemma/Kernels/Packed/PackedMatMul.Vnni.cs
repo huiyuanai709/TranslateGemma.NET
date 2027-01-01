@@ -1,5 +1,5 @@
-using System.Runtime.InteropServices;
 using TranslateGemma.Gguf;
+using TranslateGemma.Kernels;
 
 namespace TranslateGemma.Kernels.Packed;
 
@@ -8,10 +8,6 @@ internal static unsafe partial class PackedMatMul
 {
     static bool UseVnni => GemmVnni.IsSupported;
 
-    static BlockQ8Kx4Vnni* _quads;
-    static BlockQ8KVnni* _rows;
-    static nuint _quadBytes, _rowBytes;
-
     readonly struct Product(PackedPanel panel, float* y, int groups)
     {
         public readonly PackedPanel Panel = panel;
@@ -19,7 +15,7 @@ internal static unsafe partial class PackedMatMul
         public readonly int Groups = groups;
     }
 
-    static bool MulVnni(GgufFile file, float* x, int m, GgufTensor w0, float* y0,
+    static bool MulVnni(GgufFile file, MatMulScratch scratch, float* x, int m, GgufTensor w0, float* y0,
         GgufTensor? w1 = null, float* y1 = null, GgufTensor? w2 = null, float* y2 = null)
     {
         int k = w0.RowsWidth;
@@ -32,8 +28,8 @@ internal static unsafe partial class PackedMatMul
         int nb = k / Qk.SuperBlock;
         int quads = m / 4;
         int tail = m & 3;
-        BlockQ8Kx4Vnni* a4 = RentAligned(ref _quads, ref _quadBytes, (nuint)quads * (nuint)nb * (nuint)sizeof(BlockQ8Kx4Vnni));
-        BlockQ8KVnni* a1 = RentAligned(ref _rows, ref _rowBytes, (nuint)tail * (nuint)nb * (nuint)sizeof(BlockQ8KVnni));
+        BlockQ8Kx4Vnni* a4 = scratch.Quads((nuint)quads * (nuint)nb * (nuint)sizeof(BlockQ8Kx4Vnni));
+        BlockQ8KVnni* a1 = scratch.Rows((nuint)tail * (nuint)nb * (nuint)sizeof(BlockQ8KVnni));
         QuantizeVnni(x, m, k, a4, a1);
 
         int total = p0.Groups + p1.Groups + p2.Groups;
@@ -105,16 +101,5 @@ internal static unsafe partial class PackedMatMul
         BlockQ6K* q6src = (BlockQ6K*)file.Data(weight);
         RowWorkers.RunItems(groups, minimum: 2, g => VnniPack.Q6(q6src + g * 8L * nb, nb, q6 + (long)g * nb, nb));
         return new PackedPanel { Q6Vnni = q6 };
-    }
-
-    static T* RentAligned<T>(ref T* slot, ref nuint held, nuint bytes) where T : unmanaged
-    {
-        if (held < bytes)
-        {
-            NativeMemory.AlignedFree(slot);
-            slot = (T*)NativeMemory.AlignedAlloc(bytes, 64);
-            held = bytes;
-        }
-        return slot;
     }
 }
