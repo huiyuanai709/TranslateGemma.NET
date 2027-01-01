@@ -11,7 +11,7 @@
 已实现：
 
 - GGUF 加载：F32、F16、BF16、Q8_0、Q4_K、Q5_K、Q6_K
-- 量化矩阵乘：Q4_K 解码在可用时走 AVX-VNNI；Q6_K 解码在 SIMD 寄存器里展开；预填充先反量化八行权重，再用 AVX-512 内核让每次权重加载覆盖四个 token，并提供 AVX2/FMA 路径
+- 量化矩阵乘：预填充把 Q4_K 和 Q6_K 重排成 8 列面板，再用整数 GEMM 乘 Q8_K 激活；解码走打包后的 Q4_K 和 Q6_K 点积，并保留原来的浮点内核和 AVX-VNNI 作为回退
 - Gemma 3 4B 解码器：缩放词嵌入、RMSNorm、Q/K RMSNorm、RoPE、分组查询注意力、滑动窗口层、GeGLU
 - 从 GGUF 词表加载的 SentencePiece 分词
 - 官方文本对话模板，以及模板中的语言代码（含 WMT24++ 语言）
@@ -42,9 +42,11 @@
 
 | 输入 | 输出 | 耗时 |
 | --- | --- | --- |
-| en → de，`The workshop opens at eight.` | `Die Veranstaltung beginnt um 8 Uhr.` | 4.2 秒 |
-| en → zh-Hans，`Good morning.` | `早上好。` | 3.5 秒 |
-| en → fr，`Please close the door.` | `Veuillez fermer la porte, s'il vous plaît.` | 4.9 秒 |
+| en → de，`The workshop opens at eight.` | `Die Veranstaltung beginnt um 8 Uhr.` | 3.9 秒 |
+| en → zh-Hans，`Good morning.` | `早上好。` | 3.2 秒 |
+| en → fr，`Please close the door.` | `Veuillez fermer la porte, s'il vous plaît.` | 4.7 秒 |
+
+这些耗时包含进程启动、模型加载，以及大约 1.5 秒的一次性权重重排。模型已经加载后，同样三句大约是 2.3 秒、1.4 秒和 2.9 秒。
 
 德语这句保留了时间，但把 workshop opens 写成了 event begins。这是该 Q4_K_M 文件在两个运行时里给出的原文。这些检查比较的是实现是否一致，不是翻译质量评估。
 

@@ -44,6 +44,13 @@ internal static unsafe class QuantMatMul
 
         fixed (float* xp = x)
         fixed (float* yp = y)
+        {
+            if (Packed.PackedMatMul.TryMul(file, weight, xp, m, yp))
+                return;
+        }
+
+        fixed (float* xp = x)
+        fixed (float* yp = y)
         fixed (sbyte* qp = _q8)
         fixed (float* sp = _q8Scales)
         fixed (int* bp = _q8Sums)
