@@ -43,15 +43,25 @@ internal static unsafe class MappedPages
         if (!OperatingSystem.IsLinux() || byteLength <= 0) return true;
         if (!TryInterior(address, byteLength, out nuint alignedStart, out nuint length)) return true;
 
-        int pages = checked((int)(length / (nuint)Environment.SystemPageSize));
-        byte[] vec = new byte[pages];
-        fixed (byte* residency = vec)
+        int page = Environment.SystemPageSize;
+        int pages = checked((int)(length / (nuint)page));
+        try
         {
-            if (Mincore((void*)alignedStart, length, residency) != 0) return true;
+            using var pagemap = new FileStream("/proc/self/pagemap", FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            Span<byte> entry = stackalloc byte[8];
+            ulong first = (ulong)(alignedStart / (nuint)page);
+            for (int i = 0; i < pages; i++)
+            {
+                pagemap.Position = checked((long)(first + (ulong)i) * 8);
+                if (pagemap.Read(entry) != 8) return true;
+                if ((BitConverter.ToUInt64(entry) & (1UL << 63)) != 0) return true;
+            }
+            return false;
         }
-        foreach (byte bit in vec)
-            if ((bit & 1) != 0) return true;
-        return false;
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return true;
+        }
     }
 
     static bool TryInterior(byte* address, long byteLength, out nuint alignedStart, out nuint length)
@@ -73,9 +83,6 @@ internal static unsafe class MappedPages
 
     [DllImport("libc", EntryPoint = "madvise", SetLastError = true)]
     private static extern int Madvise(void* address, nuint length, int advice);
-
-    [DllImport("libc", EntryPoint = "mincore", SetLastError = true)]
-    private static extern int Mincore(void* address, nuint length, byte* vec);
 
     [DllImport("kernel32", EntryPoint = "DiscardVirtualMemory", SetLastError = true)]
     private static extern int DiscardVirtualMemory(void* address, nuint length);
