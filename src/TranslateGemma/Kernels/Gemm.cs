@@ -6,7 +6,7 @@ namespace TranslateGemma.Kernels;
 
 /// <summary>
 /// Small GEMM and GEMV microkernels over already-dequantized float rows.
-/// Eight weight rows share each activation load.
+/// Eight weight rows share each activation load. AVX-512 reuses each weight across four tokens.
 /// </summary>
 internal static unsafe class Gemm
 {
@@ -50,11 +50,62 @@ internal static unsafe class Gemm
         float* w7 = w + 7 * k;
         int limit = k & ~15;
         int i = 0;
-        // Two tokens share each weight load. Eight rows times two tokens fits in the AVX-512 register file.
+        // Four tokens share each weight load. Four rows times four tokens fits in the AVX-512 register file.
+        for (; i <= m - 4; i += 4)
+        {
+            Tile4Avx512(w0, w1, w2, w3, k, limit, x + i * k, y + i * n + row0, n);
+            Tile4Avx512(w4, w5, w6, w7, k, limit, x + i * k, y + i * n + row0 + 4, n);
+        }
         for (; i <= m - 2; i += 2)
             Tile2Avx512(w0, w1, w2, w3, w4, w5, w6, w7, k, limit, x + i * k, x + (i + 1) * k, y + i * n + row0, y + (i + 1) * n + row0);
         for (; i < m; i++)
             Tile1Avx512(w0, w1, w2, w3, w4, w5, w6, w7, k, limit, x + i * k, y + i * n + row0);
+    }
+
+    static void Tile4Avx512(float* w0, float* w1, float* w2, float* w3, int k, int limit, float* x, float* y, int n)
+    {
+        float* x0 = x;
+        float* x1 = x + k;
+        float* x2 = x + 2 * k;
+        float* x3 = x + 3 * k;
+        Vector512<float> a00 = Vector512<float>.Zero, a01 = Vector512<float>.Zero, a02 = Vector512<float>.Zero, a03 = Vector512<float>.Zero;
+        Vector512<float> a10 = Vector512<float>.Zero, a11 = Vector512<float>.Zero, a12 = Vector512<float>.Zero, a13 = Vector512<float>.Zero;
+        Vector512<float> a20 = Vector512<float>.Zero, a21 = Vector512<float>.Zero, a22 = Vector512<float>.Zero, a23 = Vector512<float>.Zero;
+        Vector512<float> a30 = Vector512<float>.Zero, a31 = Vector512<float>.Zero, a32 = Vector512<float>.Zero, a33 = Vector512<float>.Zero;
+        int p = 0;
+        for (; p < limit; p += 16)
+        {
+            Vector512<float> x0v = Vector512.Load(x0 + p);
+            Vector512<float> x1v = Vector512.Load(x1 + p);
+            Vector512<float> x2v = Vector512.Load(x2 + p);
+            Vector512<float> x3v = Vector512.Load(x3 + p);
+            Vector512<float> wv;
+            wv = Vector512.Load(w0 + p);
+            a00 = Avx512F.FusedMultiplyAdd(wv, x0v, a00); a01 = Avx512F.FusedMultiplyAdd(wv, x1v, a01);
+            a02 = Avx512F.FusedMultiplyAdd(wv, x2v, a02); a03 = Avx512F.FusedMultiplyAdd(wv, x3v, a03);
+            wv = Vector512.Load(w1 + p);
+            a10 = Avx512F.FusedMultiplyAdd(wv, x0v, a10); a11 = Avx512F.FusedMultiplyAdd(wv, x1v, a11);
+            a12 = Avx512F.FusedMultiplyAdd(wv, x2v, a12); a13 = Avx512F.FusedMultiplyAdd(wv, x3v, a13);
+            wv = Vector512.Load(w2 + p);
+            a20 = Avx512F.FusedMultiplyAdd(wv, x0v, a20); a21 = Avx512F.FusedMultiplyAdd(wv, x1v, a21);
+            a22 = Avx512F.FusedMultiplyAdd(wv, x2v, a22); a23 = Avx512F.FusedMultiplyAdd(wv, x3v, a23);
+            wv = Vector512.Load(w3 + p);
+            a30 = Avx512F.FusedMultiplyAdd(wv, x0v, a30); a31 = Avx512F.FusedMultiplyAdd(wv, x1v, a31);
+            a32 = Avx512F.FusedMultiplyAdd(wv, x2v, a32); a33 = Avx512F.FusedMultiplyAdd(wv, x3v, a33);
+        }
+
+        y[0] = Vector512.Sum(a00); y[n] = Vector512.Sum(a01); y[2 * n] = Vector512.Sum(a02); y[3 * n] = Vector512.Sum(a03);
+        y[1] = Vector512.Sum(a10); y[n + 1] = Vector512.Sum(a11); y[2 * n + 1] = Vector512.Sum(a12); y[3 * n + 1] = Vector512.Sum(a13);
+        y[2] = Vector512.Sum(a20); y[n + 2] = Vector512.Sum(a21); y[2 * n + 2] = Vector512.Sum(a22); y[3 * n + 2] = Vector512.Sum(a23);
+        y[3] = Vector512.Sum(a30); y[n + 3] = Vector512.Sum(a31); y[2 * n + 3] = Vector512.Sum(a32); y[3 * n + 3] = Vector512.Sum(a33);
+        for (; p < k; p++)
+        {
+            float xa = x0[p], xb = x1[p], xc = x2[p], xd = x3[p];
+            y[0] += w0[p] * xa; y[n] += w0[p] * xb; y[2 * n] += w0[p] * xc; y[3 * n] += w0[p] * xd;
+            y[1] += w1[p] * xa; y[n + 1] += w1[p] * xb; y[2 * n + 1] += w1[p] * xc; y[3 * n + 1] += w1[p] * xd;
+            y[2] += w2[p] * xa; y[n + 2] += w2[p] * xb; y[2 * n + 2] += w2[p] * xc; y[3 * n + 2] += w2[p] * xd;
+            y[3] += w3[p] * xa; y[n + 3] += w3[p] * xb; y[2 * n + 3] += w3[p] * xc; y[3 * n + 3] += w3[p] * xd;
+        }
     }
 
     static void Tile2Avx512(
@@ -158,7 +209,10 @@ internal static unsafe class Gemm
     static void Panel8Avx2(float* w, int k, float* x, int m, float* y, int n, int row0)
     {
         int limit = k & ~7;
-        for (int i = 0; i < m; i++)
+        int i = 0;
+        for (; i <= m - 2; i += 2)
+            Tile2Avx2(w, k, limit, x + i * k, x + (i + 1) * k, y + i * n + row0, y + (i + 1) * n + row0);
+        for (; i < m; i++)
         {
             float* xi = x + i * k;
             Vector256<float> a0 = Vector256<float>.Zero;
@@ -193,6 +247,42 @@ internal static unsafe class Gemm
             yi[6] = Finish(a6, w + 6 * k, xi, p, k);
             yi[7] = Finish(a7, w + 7 * k, xi, p, k);
         }
+    }
+
+    static void Tile2Avx2(float* w, int k, int limit, float* x0, float* x1, float* y0, float* y1)
+    {
+        Vector256<float> a00 = Vector256<float>.Zero, a01 = Vector256<float>.Zero;
+        Vector256<float> a10 = Vector256<float>.Zero, a11 = Vector256<float>.Zero;
+        Vector256<float> a20 = Vector256<float>.Zero, a21 = Vector256<float>.Zero;
+        Vector256<float> a30 = Vector256<float>.Zero, a31 = Vector256<float>.Zero;
+        Vector256<float> a40 = Vector256<float>.Zero, a41 = Vector256<float>.Zero;
+        Vector256<float> a50 = Vector256<float>.Zero, a51 = Vector256<float>.Zero;
+        Vector256<float> a60 = Vector256<float>.Zero, a61 = Vector256<float>.Zero;
+        Vector256<float> a70 = Vector256<float>.Zero, a71 = Vector256<float>.Zero;
+        int p = 0;
+        for (; p < limit; p += 8)
+        {
+            Vector256<float> x0v = Vector256.Load(x0 + p);
+            Vector256<float> x1v = Vector256.Load(x1 + p);
+            Vector256<float> wv;
+            wv = Vector256.Load(w + p); a00 = Fma.MultiplyAdd(wv, x0v, a00); a01 = Fma.MultiplyAdd(wv, x1v, a01);
+            wv = Vector256.Load(w + k + p); a10 = Fma.MultiplyAdd(wv, x0v, a10); a11 = Fma.MultiplyAdd(wv, x1v, a11);
+            wv = Vector256.Load(w + 2 * k + p); a20 = Fma.MultiplyAdd(wv, x0v, a20); a21 = Fma.MultiplyAdd(wv, x1v, a21);
+            wv = Vector256.Load(w + 3 * k + p); a30 = Fma.MultiplyAdd(wv, x0v, a30); a31 = Fma.MultiplyAdd(wv, x1v, a31);
+            wv = Vector256.Load(w + 4 * k + p); a40 = Fma.MultiplyAdd(wv, x0v, a40); a41 = Fma.MultiplyAdd(wv, x1v, a41);
+            wv = Vector256.Load(w + 5 * k + p); a50 = Fma.MultiplyAdd(wv, x0v, a50); a51 = Fma.MultiplyAdd(wv, x1v, a51);
+            wv = Vector256.Load(w + 6 * k + p); a60 = Fma.MultiplyAdd(wv, x0v, a60); a61 = Fma.MultiplyAdd(wv, x1v, a61);
+            wv = Vector256.Load(w + 7 * k + p); a70 = Fma.MultiplyAdd(wv, x0v, a70); a71 = Fma.MultiplyAdd(wv, x1v, a71);
+        }
+
+        y0[0] = Finish(a00, w, x0, p, k); y1[0] = Finish(a01, w, x1, p, k);
+        y0[1] = Finish(a10, w + k, x0, p, k); y1[1] = Finish(a11, w + k, x1, p, k);
+        y0[2] = Finish(a20, w + 2 * k, x0, p, k); y1[2] = Finish(a21, w + 2 * k, x1, p, k);
+        y0[3] = Finish(a30, w + 3 * k, x0, p, k); y1[3] = Finish(a31, w + 3 * k, x1, p, k);
+        y0[4] = Finish(a40, w + 4 * k, x0, p, k); y1[4] = Finish(a41, w + 4 * k, x1, p, k);
+        y0[5] = Finish(a50, w + 5 * k, x0, p, k); y1[5] = Finish(a51, w + 5 * k, x1, p, k);
+        y0[6] = Finish(a60, w + 6 * k, x0, p, k); y1[6] = Finish(a61, w + 6 * k, x1, p, k);
+        y0[7] = Finish(a70, w + 7 * k, x0, p, k); y1[7] = Finish(a71, w + 7 * k, x1, p, k);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

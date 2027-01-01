@@ -25,7 +25,7 @@ public class KernelTests
     {
         const int rows = 8;
         const int k = 64;
-        const int m = 5;
+        const int m = 9;
         const int n = 11;
         float[] weights = new float[rows * k];
         float[] x = new float[m * k];
