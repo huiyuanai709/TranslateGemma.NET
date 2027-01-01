@@ -21,6 +21,38 @@ public class KernelTests
     }
 
     [Fact]
+    public void PanelGemm_Matches_Row_Dots()
+    {
+        const int rows = 8;
+        const int k = 64;
+        const int m = 5;
+        const int n = 11;
+        float[] weights = new float[rows * k];
+        float[] x = new float[m * k];
+        float[] y = new float[m * n];
+        for (int i = 0; i < weights.Length; i++) weights[i] = (i % 13) * 0.1f - 0.4f;
+        for (int i = 0; i < x.Length; i++) x[i] = (i % 7) * 0.2f - 0.3f;
+
+        unsafe
+        {
+            fixed (float* wp = weights)
+            fixed (float* xp = x)
+            fixed (float* yp = y)
+                Gemm.PanelMul(wp, rows, k, xp, m, yp, n, 2);
+        }
+
+        for (int i = 0; i < m; i++)
+        {
+            for (int r = 0; r < rows; r++)
+            {
+                float expected = 0;
+                for (int p = 0; p < k; p++) expected += weights[r * k + p] * x[i * k + p];
+                Assert.Equal(expected, y[i * n + 2 + r], 3);
+            }
+        }
+    }
+
+    [Fact]
     public void AddScaled_Matches_Scalar()
     {
         float[] y = new float[19];

@@ -42,9 +42,9 @@
 
 | 输入 | 输出 | 耗时 |
 | --- | --- | --- |
-| en → de，`The workshop opens at eight.` | `Die Veranstaltung beginnt um 8 Uhr.` | 8.9 秒，原先 86.6 秒 |
-| en → zh-Hans，`Good morning.` | `早上好。` | 8.0 秒，原先 77.7 秒 |
-| en → fr，`Please close the door.` | `Veuillez fermer la porte, s'il vous plaît.` | 11.7 秒，原先 91.2 秒 |
+| en → de，`The workshop opens at eight.` | `Die Veranstaltung beginnt um 8 Uhr.` | 5.9 秒 |
+| en → zh-Hans，`Good morning.` | `早上好。` | 4.5 秒 |
+| en → fr，`Please close the door.` | `Veuillez fermer la porte, s'il vous plaît.` | 7.3 秒 |
 
 德语这句保留了时间，但把 workshop opens 写成了 event begins。这是该 Q4_K_M 文件在两个运行时里给出的原文。这些检查比较的是实现是否一致，不是翻译质量评估。
 

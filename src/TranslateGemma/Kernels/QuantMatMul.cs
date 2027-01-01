@@ -4,10 +4,12 @@ namespace TranslateGemma.Kernels;
 
 /// <summary>
 /// Matrix products against packed GGML weights.
-/// Decode uses a fused quantized row dot. Prefill dequantizes each weight row once and reuses it across tokens.
+/// Each worker dequantizes a panel of rows once, then a SIMD microkernel multiplies that panel by every token.
 /// </summary>
 internal static unsafe class QuantMatMul
 {
+    [ThreadStatic] static float[]? _scratch;
+
     /// <summary>
     /// y[m, n] = x[m, k] * W^T, where W is stored as n rows of length k (ggml ne = [k, n]).
     /// </summary>
@@ -28,14 +30,14 @@ internal static unsafe class QuantMatMul
             nint xAddr = (nint)xp;
             nint yAddr = (nint)yp;
             nint dataAddr = (nint)data;
-            int workers = n >= 64 ? Math.Max(1, Environment.ProcessorCount) : 1;
+            int workers = n >= 64 ? Math.Min(RowWorkers.Count, n) : 1;
             if (workers == 1)
             {
                 MulRange(type, (byte*)dataAddr, rowBytes, (float*)xAddr, (float*)yAddr, m, k, n, 0, n);
                 return;
             }
 
-            Parallel.For(0, workers, worker =>
+            RowWorkers.Run(workers, worker =>
             {
                 int start = (int)((long)worker * n / workers);
                 int end = (int)((long)(worker + 1) * n / workers);
@@ -53,43 +55,44 @@ internal static unsafe class QuantMatMul
             return;
         }
 
-        const int panel = 4;
-        float* scratch = stackalloc float[panel * k];
-        int panelRow = start;
-        for (; panelRow <= end - panel; panelRow += panel)
+        float[] scratch = _scratch ??= new float[Gemm.Panel * 10240];
+        if (scratch.Length < Gemm.Panel * k)
+            _scratch = scratch = new float[Gemm.Panel * k];
+
+        fixed (float* wp = scratch)
         {
-            for (int r = 0; r < panel; r++)
-                DequantRow(type, data + (panelRow + r) * rowBytes, k, scratch + r * k);
-            for (int i = 0; i < m; i++)
+            int row = start;
+            for (; row <= end - Gemm.Panel; row += Gemm.Panel)
             {
-                float* xi = x + i * k;
-                for (int r = 0; r < panel; r++)
-                    y[i * n + panelRow + r] = SimdOps.Dot(new ReadOnlySpan<float>(scratch + r * k, k), new ReadOnlySpan<float>(xi, k));
+                for (int r = 0; r < Gemm.Panel; r++)
+                    DequantRow(type, data + (row + r) * rowBytes, k, wp + r * k);
+                Gemm.PanelMul(wp, Gemm.Panel, k, x, m, y, n, row);
             }
-        }
-        for (; panelRow < end; panelRow++)
-        {
-            DequantRow(type, data + panelRow * rowBytes, k, scratch);
-            for (int i = 0; i < m; i++)
-                y[i * n + panelRow] = SimdOps.Dot(new ReadOnlySpan<float>(scratch, k), new ReadOnlySpan<float>(x + i * k, k));
+
+            int tail = end - row;
+            if (tail > 0)
+            {
+                for (int r = 0; r < tail; r++)
+                    DequantRow(type, data + (row + r) * rowBytes, k, wp + r * k);
+                Gemm.PanelMul(wp, tail, k, x, m, y, n, row);
+            }
         }
     }
 
     static void DequantRow(GgmlType type, byte* row, int k, float* dst)
     {
-        int offset = 0;
         switch (type)
         {
             case GgmlType.Q4_K:
-                for (; offset < k; offset += GgmlQuant.QkK)
+                for (int offset = 0; offset < k; offset += GgmlQuant.QkK)
                     QuantDot.DequantQ4KBlock(row + (offset / GgmlQuant.QkK) * 144, dst + offset);
                 return;
             case GgmlType.Q5_K:
-                for (; offset < k; offset += GgmlQuant.QkK)
+                for (int offset = 0; offset < k; offset += GgmlQuant.QkK)
                     QuantDot.DequantQ5KBlock(row + (offset / GgmlQuant.QkK) * 176, dst + offset);
                 return;
             case GgmlType.Q6_K:
-                for (; offset < k; offset += GgmlQuant.QkK)
+                for (int offset = 0; offset < k; offset += GgmlQuant.QkK)
                     QuantDot.DequantQ6KBlock(row + (offset / GgmlQuant.QkK) * 210, dst + offset);
                 return;
             default:
