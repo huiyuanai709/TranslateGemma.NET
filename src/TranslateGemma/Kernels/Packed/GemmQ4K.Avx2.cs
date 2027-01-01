@@ -92,27 +92,10 @@ public static unsafe partial class GemmQ4K
                         Vector256<sbyte> l3 = Avx2.BroadcastScalarToVector256(a + 3).AsSByte();
                         Vector256<short> i3a = Avx2.MultiplyAddAdjacent(r0123, l3);
                         Vector256<short> i3b = Avx2.MultiplyAddAdjacent(r4567, l3);
-                        q += 64;
-                        a += 4;
-                        for (int s = 1; s < 4; s++)
-                        {
-                            r0123 = Avx2.And(Avx.LoadVector256(q), m4b);
-                            r4567 = Avx2.And(Avx.LoadVector256(q + 32), m4b);
-                            l0 = Avx2.BroadcastScalarToVector256(a).AsSByte();
-                            i0a = Avx2.Add(i0a, Avx2.MultiplyAddAdjacent(r0123, l0));
-                            i0b = Avx2.Add(i0b, Avx2.MultiplyAddAdjacent(r4567, l0));
-                            l1 = Avx2.BroadcastScalarToVector256(a + 1).AsSByte();
-                            i1a = Avx2.Add(i1a, Avx2.MultiplyAddAdjacent(r0123, l1));
-                            i1b = Avx2.Add(i1b, Avx2.MultiplyAddAdjacent(r4567, l1));
-                            l2 = Avx2.BroadcastScalarToVector256(a + 2).AsSByte();
-                            i2a = Avx2.Add(i2a, Avx2.MultiplyAddAdjacent(r0123, l2));
-                            i2b = Avx2.Add(i2b, Avx2.MultiplyAddAdjacent(r4567, l2));
-                            l3 = Avx2.BroadcastScalarToVector256(a + 3).AsSByte();
-                            i3a = Avx2.Add(i3a, Avx2.MultiplyAddAdjacent(r0123, l3));
-                            i3b = Avx2.Add(i3b, Avx2.MultiplyAddAdjacent(r4567, l3));
-                            q += 64;
-                            a += 4;
-                        }
+                        AccumAvx2(q + 64, a + 4, m4b, high: false, ref i0a, ref i0b, ref i1a, ref i1b, ref i2a, ref i2b, ref i3a, ref i3b);
+                        AccumAvx2(q + 128, a + 8, m4b, high: false, ref i0a, ref i0b, ref i1a, ref i1b, ref i2a, ref i2b, ref i3a, ref i3b);
+                        AccumAvx2(q + 192, a + 12, m4b, high: false, ref i0a, ref i0b, ref i1a, ref i1b, ref i2a, ref i2b, ref i3a, ref i3b);
+                        a += 16;
 
                         Vector256<short> scLo = Avx.LoadVector256(sc);
                         acc0 = Fmadd(acc0, RowSum(i0a, i0b, scLo), cs0);
@@ -136,27 +119,10 @@ public static unsafe partial class GemmQ4K
                         l3 = Avx2.BroadcastScalarToVector256(a + 3).AsSByte();
                         i3a = Avx2.MultiplyAddAdjacent(r0123, l3);
                         i3b = Avx2.MultiplyAddAdjacent(r4567, l3);
-                        q += 64;
-                        a += 4;
-                        for (int s = 1; s < 4; s++)
-                        {
-                            r0123 = Avx2.And(Avx2.ShiftRightLogical(Avx.LoadVector256(q).AsUInt16(), 4).AsByte(), m4b);
-                            r4567 = Avx2.And(Avx2.ShiftRightLogical(Avx.LoadVector256(q + 32).AsUInt16(), 4).AsByte(), m4b);
-                            l0 = Avx2.BroadcastScalarToVector256(a).AsSByte();
-                            i0a = Avx2.Add(i0a, Avx2.MultiplyAddAdjacent(r0123, l0));
-                            i0b = Avx2.Add(i0b, Avx2.MultiplyAddAdjacent(r4567, l0));
-                            l1 = Avx2.BroadcastScalarToVector256(a + 1).AsSByte();
-                            i1a = Avx2.Add(i1a, Avx2.MultiplyAddAdjacent(r0123, l1));
-                            i1b = Avx2.Add(i1b, Avx2.MultiplyAddAdjacent(r4567, l1));
-                            l2 = Avx2.BroadcastScalarToVector256(a + 2).AsSByte();
-                            i2a = Avx2.Add(i2a, Avx2.MultiplyAddAdjacent(r0123, l2));
-                            i2b = Avx2.Add(i2b, Avx2.MultiplyAddAdjacent(r4567, l2));
-                            l3 = Avx2.BroadcastScalarToVector256(a + 3).AsSByte();
-                            i3a = Avx2.Add(i3a, Avx2.MultiplyAddAdjacent(r0123, l3));
-                            i3b = Avx2.Add(i3b, Avx2.MultiplyAddAdjacent(r4567, l3));
-                            q += 64;
-                            a += 4;
-                        }
+                        AccumAvx2(q + 64, a + 4, m4b, high: true, ref i0a, ref i0b, ref i1a, ref i1b, ref i2a, ref i2b, ref i3a, ref i3b);
+                        AccumAvx2(q + 128, a + 8, m4b, high: true, ref i0a, ref i0b, ref i1a, ref i1b, ref i2a, ref i2b, ref i3a, ref i3b);
+                        AccumAvx2(q + 192, a + 12, m4b, high: true, ref i0a, ref i0b, ref i1a, ref i1b, ref i2a, ref i2b, ref i3a, ref i3b);
+                        a += 16;
 
                         Vector256<short> scHi = Avx.LoadVector256(sc + 16);
                         acc0 = Fmadd(acc0, RowSum(i0a, i0b, scHi), cs0);
@@ -203,6 +169,33 @@ public static unsafe partial class GemmQ4K
                 Avx.Store(dst + (y * 4 + 3) * ldc + x * 8, Avx.Subtract(Avx2.PermuteVar8x32(acc3, colPerm), min3));
             }
         }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void AccumAvx2(byte* q, long* a, Vector256<byte> m4b, bool high,
+        ref Vector256<short> i0a, ref Vector256<short> i0b,
+        ref Vector256<short> i1a, ref Vector256<short> i1b,
+        ref Vector256<short> i2a, ref Vector256<short> i2b,
+        ref Vector256<short> i3a, ref Vector256<short> i3b)
+    {
+        Vector256<byte> r0123 = high
+            ? Avx2.And(Avx2.ShiftRightLogical(Avx.LoadVector256(q).AsUInt16(), 4).AsByte(), m4b)
+            : Avx2.And(Avx.LoadVector256(q), m4b);
+        Vector256<byte> r4567 = high
+            ? Avx2.And(Avx2.ShiftRightLogical(Avx.LoadVector256(q + 32).AsUInt16(), 4).AsByte(), m4b)
+            : Avx2.And(Avx.LoadVector256(q + 32), m4b);
+        Vector256<sbyte> l0 = Avx2.BroadcastScalarToVector256(a).AsSByte();
+        i0a = Avx2.Add(i0a, Avx2.MultiplyAddAdjacent(r0123, l0));
+        i0b = Avx2.Add(i0b, Avx2.MultiplyAddAdjacent(r4567, l0));
+        Vector256<sbyte> l1 = Avx2.BroadcastScalarToVector256(a + 1).AsSByte();
+        i1a = Avx2.Add(i1a, Avx2.MultiplyAddAdjacent(r0123, l1));
+        i1b = Avx2.Add(i1b, Avx2.MultiplyAddAdjacent(r4567, l1));
+        Vector256<sbyte> l2 = Avx2.BroadcastScalarToVector256(a + 2).AsSByte();
+        i2a = Avx2.Add(i2a, Avx2.MultiplyAddAdjacent(r0123, l2));
+        i2b = Avx2.Add(i2b, Avx2.MultiplyAddAdjacent(r4567, l2));
+        Vector256<sbyte> l3 = Avx2.BroadcastScalarToVector256(a + 3).AsSByte();
+        i3a = Avx2.Add(i3a, Avx2.MultiplyAddAdjacent(r0123, l3));
+        i3b = Avx2.Add(i3b, Avx2.MultiplyAddAdjacent(r4567, l3));
     }
 
     /// <summary>
