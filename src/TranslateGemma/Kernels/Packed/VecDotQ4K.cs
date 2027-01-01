@@ -260,27 +260,10 @@ public static unsafe class VecDotQ4K
             Vector256<short> scales = Vector256.Create(sc128, sc128);
             Vector256<int> sumi = Vector256<int>.Zero;
 
-            for (int j = 0; j < Qk.SuperBlock / 64; j++)
-            {
-                Vector256<byte> scaleL = Avx2.Shuffle(scales.AsByte(), ScaleShuffle(2 * j + 0));
-                Vector256<byte> scaleH = Avx2.Shuffle(scales.AsByte(), ScaleShuffle(2 * j + 1));
-
-                Vector256<byte> q4bits = Avx.LoadVector256(q4);
-                q4 += 32;
-                Vector256<byte> q4l = Avx2.And(q4bits, m4);
-                Vector256<byte> q4h = Avx2.And(Avx2.ShiftRightLogical(q4bits.AsUInt16(), 4).AsByte(), m4);
-
-                Vector256<sbyte> q8l = Avx.LoadVector256(q8);
-                q8 += 32;
-                Vector256<short> p16l = Avx2.MultiplyAddAdjacent(q4l, q8l);
-                Vector256<int> p32l = Avx2.MultiplyAddAdjacent(p16l, scaleL.AsInt16());
-
-                Vector256<sbyte> q8h = Avx.LoadVector256(q8);
-                q8 += 32;
-                Vector256<short> p16h = Avx2.MultiplyAddAdjacent(q4h, q8h);
-                Vector256<int> p32h = Avx2.MultiplyAddAdjacent(p16h, scaleH.AsInt16());
-                sumi = Avx2.Add(sumi, Avx2.Add(p32l, p32h));
-            }
+            sumi = Avx2.Add(sumi, Dot64Avx2(q4, q8, scales, m4, 0));
+            sumi = Avx2.Add(sumi, Dot64Avx2(q4 + 32, q8 + 64, scales, m4, 1));
+            sumi = Avx2.Add(sumi, Dot64Avx2(q4 + 64, q8 + 128, scales, m4, 2));
+            sumi = Avx2.Add(sumi, Dot64Avx2(q4 + 96, q8 + 192, scales, m4, 3));
 
             acc = Simd.UseFma
                 ? Fma.MultiplyAdd(Avx.ConvertToVector256Single(sumi), Vector256.Create(d), acc)
@@ -360,6 +343,21 @@ public static unsafe class VecDotQ4K
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static Vector512<short> ScaleIdx512(int s0, int s1) =>
         Vector512.Create(Vector256.Create((short)s0), Vector256.Create((short)s1));
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<int> Dot64Avx2(byte* q4, sbyte* q8, Vector256<short> scales, Vector256<byte> m4, int j)
+    {
+        Vector256<byte> scaleL = Avx2.Shuffle(scales.AsByte(), ScaleShuffle(2 * j + 0));
+        Vector256<byte> scaleH = Avx2.Shuffle(scales.AsByte(), ScaleShuffle(2 * j + 1));
+        Vector256<byte> q4bits = Avx.LoadVector256(q4);
+        Vector256<byte> q4l = Avx2.And(q4bits, m4);
+        Vector256<byte> q4h = Avx2.And(Avx2.ShiftRightLogical(q4bits.AsUInt16(), 4).AsByte(), m4);
+        Vector256<short> p16l = Avx2.MultiplyAddAdjacent(q4l, Avx.LoadVector256(q8));
+        Vector256<int> p32l = Avx2.MultiplyAddAdjacent(p16l, scaleL.AsInt16());
+        Vector256<short> p16h = Avx2.MultiplyAddAdjacent(q4h, Avx.LoadVector256(q8 + 32));
+        Vector256<int> p32h = Avx2.MultiplyAddAdjacent(p16h, scaleH.AsInt16());
+        return Avx2.Add(p32l, p32h);
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static Vector256<byte> ScaleShuffle(int i)
