@@ -149,9 +149,7 @@ internal sealed class Gemma3Model : IDisposable
             for (int i = 0; i < m; i++)
                 SimdOps.RmsNorm(_hiddenBatch.AsSpan(i * hidden, hidden), layer.AttnNorm, _normBatch.AsSpan(i * hidden, hidden), _cfg.RmsEps);
 
-            QuantMatMul.Mul(_file, layer.Q, _normBatch, m, _queryBatch);
-            QuantMatMul.Mul(_file, layer.K, _normBatch, m, _keyBatch);
-            QuantMatMul.Mul(_file, layer.V, _normBatch, m, _valueBatch);
+            QuantMatMul.MulShared(_file, _normBatch, m, layer.Q, _queryBatch, layer.K, _keyBatch, layer.V, _valueBatch);
 
             for (int i = 0; i < m; i++)
             {
@@ -172,8 +170,7 @@ internal sealed class Gemma3Model : IDisposable
                 SimdOps.RmsNorm(_hiddenBatch.AsSpan(i * hidden, hidden), layer.FfnNorm, _normBatch.AsSpan(i * hidden, hidden), _cfg.RmsEps);
             }
 
-            QuantMatMul.Mul(_file, layer.Gate, _normBatch, m, _gateBatch);
-            QuantMatMul.Mul(_file, layer.Up, _normBatch, m, _upBatch);
+            QuantMatMul.MulShared(_file, _normBatch, m, layer.Gate, _gateBatch, layer.Up, _upBatch);
             for (int i = 0; i < m; i++)
                 SimdOps.GeluTanhMul(_gateBatch.AsSpan(i * _cfg.FeedForwardLength, _cfg.FeedForwardLength), _upBatch.AsSpan(i * _cfg.FeedForwardLength, _cfg.FeedForwardLength));
             QuantMatMul.Mul(_file, layer.Down, _gateBatch, m, _ffnBatch);
@@ -199,9 +196,7 @@ internal sealed class Gemma3Model : IDisposable
             Layer layer = _layers[layerIndex];
             SimdOps.RmsNorm(_hidden, layer.AttnNorm, _normed, _cfg.RmsEps);
 
-            QuantMatMul.Mul(_file, layer.Q, _normed, 1, _query);
-            QuantMatMul.Mul(_file, layer.K, _normed, 1, _key);
-            QuantMatMul.Mul(_file, layer.V, _normed, 1, _value);
+            QuantMatMul.MulShared(_file, _normed, 1, layer.Q, _query, layer.K, _key, layer.V, _value);
 
             ApplyHeadNormAndRope(_query, layer.QNorm, _cfg.HeadCount, position, layer.Sliding);
             ApplyHeadNormAndRope(_key, layer.KNorm, _cfg.HeadCountKv, position, layer.Sliding);
@@ -215,8 +210,7 @@ internal sealed class Gemma3Model : IDisposable
             SimdOps.Add(_hidden, _normed);
 
             SimdOps.RmsNorm(_hidden, layer.FfnNorm, _normed, _cfg.RmsEps);
-            QuantMatMul.Mul(_file, layer.Gate, _normed, 1, _gate);
-            QuantMatMul.Mul(_file, layer.Up, _normed, 1, _up);
+            QuantMatMul.MulShared(_file, _normed, 1, layer.Gate, _gate, layer.Up, _up);
             SimdOps.GeluTanhMul(_gate, _up);
             QuantMatMul.Mul(_file, layer.Down, _gate, 1, _ffn);
             SimdOps.RmsNorm(_ffn, layer.FfnPostNorm, _normed, _cfg.RmsEps);

@@ -28,6 +28,13 @@ internal static unsafe class QuantMatMul
         long rowBytes = GgmlQuant.ByteLength(weight.Type, k);
         GgmlType type = weight.Type;
 
+        fixed (float* xp = x)
+        fixed (float* yp = y)
+        {
+            if (Packed.PackedMatMul.TryMul(file, weight, xp, m, yp))
+                return;
+        }
+
         bool vnni = m == 1 && type == GgmlType.Q4_K && AvxVnni.IsSupported && Avx2.IsSupported && k % GgmlQuant.QkK == 0;
         if (vnni)
         {
@@ -40,13 +47,6 @@ internal static unsafe class QuantMatMul
             fixed (float* sp = _q8Scales)
             fixed (int* bp = _q8Sums)
                 QuantDot.QuantizeQ8K(xp, k, qp, sp, bp);
-        }
-
-        fixed (float* xp = x)
-        fixed (float* yp = y)
-        {
-            if (Packed.PackedMatMul.TryMul(file, weight, xp, m, yp))
-                return;
         }
 
         fixed (float* xp = x)
@@ -75,6 +75,34 @@ internal static unsafe class QuantMatMul
                 MulRange(type, (byte*)dataAddr, rowBytes, (float*)xAddr, (float*)yAddr, m, k, n, start, end, vnni, (sbyte*)qAddr, (float*)sAddr, (int*)bAddr);
             });
         }
+    }
+
+    /// <summary>
+    /// Two or three products that share the same activation rows. Prefill quantizes those
+    /// rows once; decode quantizes the single activation once and walks every output row
+    /// in one worker pass.
+    /// </summary>
+    public static void MulShared(GgufFile file, ReadOnlySpan<float> x, int m,
+        GgufTensor w0, Span<float> y0, GgufTensor w1, Span<float> y1, GgufTensor? w2 = null, Span<float> y2 = default)
+    {
+        int count = w2 is null ? 2 : 3;
+        int k = w0.RowsWidth;
+        if (x.Length < m * k || y0.Length < m * w0.RowCount || y1.Length < m * w1.RowCount
+            || (count == 3 && y2.Length < m * w2!.RowCount))
+            throw new ArgumentException("MatMul buffer is smaller than the requested shape.");
+
+        fixed (float* xp = x)
+        fixed (float* p0 = y0)
+        fixed (float* p1 = y1)
+        fixed (float* p2 = y2)
+        {
+            if (Packed.PackedMatMul.TryMulShared(file, xp, m, w0, p0, w1, p1, w2, p2, count))
+                return;
+        }
+
+        Mul(file, w0, x, m, y0);
+        Mul(file, w1, x, m, y1);
+        if (w2 is not null) Mul(file, w2, x, m, y2);
     }
 
     static void MulRange(GgmlType type, byte* data, long rowBytes, float* x, float* y, int m, int k, int n, int start, int end, bool vnni, sbyte* q8, float* scales, int* groupSums)

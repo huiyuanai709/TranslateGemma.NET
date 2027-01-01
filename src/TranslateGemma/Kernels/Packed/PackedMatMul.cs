@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics.X86;
 using TranslateGemma.Gguf;
 
 namespace TranslateGemma.Kernels.Packed;
@@ -29,53 +30,129 @@ internal static unsafe class PackedMatMul
         int nb = k / Qk.SuperBlock;
         nuint actBytes = (nuint)((padded / 4) * nb * Qk.Q8Kx4Size);
         BlockQ8Kx4* q8 = RentQ8(actBytes);
-        float* paddedX = null;
+        float* src = x;
+        float* dst = y;
         float* paddedY = null;
-        try
+        if (padded != m)
         {
-            float* src = x;
-            float* dst = y;
-            if (padded != m)
-            {
-                paddedX = (float*)NativeMemory.Alloc((nuint)((long)padded * k * sizeof(float)));
-                paddedY = (float*)NativeMemory.Alloc((nuint)((long)padded * n * sizeof(float)));
-                Buffer.MemoryCopy(x, paddedX, (long)padded * k * sizeof(float), (long)m * k * sizeof(float));
-                NativeMemory.Clear(paddedX + m * k, (nuint)((long)(padded - m) * k * sizeof(float)));
-                src = paddedX;
-                dst = paddedY;
-            }
+            float* paddedX = RentPadX((nuint)((long)padded * k * sizeof(float)));
+            paddedY = RentPadY((nuint)((long)padded * n * sizeof(float)));
+            Buffer.MemoryCopy(x, paddedX, (long)padded * k * sizeof(float), (long)m * k * sizeof(float));
+            NativeMemory.Clear(paddedX + m * k, (nuint)((long)(padded - m) * k * sizeof(float)));
+            src = paddedX;
+            dst = paddedY;
+        }
 
-            for (int g = 0; g < padded / 4; g++)
+        QuantizePrefill(src, q8, k, padded);
+        GemmPanel(panel, dst, n, q8, k, padded);
+
+        if (padded != m)
+            Buffer.MemoryCopy(paddedY, y, (long)m * n * sizeof(float), (long)m * n * sizeof(float));
+        return true;
+    }
+
+    public static bool TryMulShared(GgufFile file, float* x, int m,
+        GgufTensor w0, float* y0, GgufTensor w1, float* y1, GgufTensor? w2, float* y2, int count)
+    {
+        if (m == 1) return TryGemvShared(file, x, w0, y0, w1, y1, w2, y2, count);
+        if (m < 2 || !Simd.UsePanels) return false;
+        if (!CanPrefill(w0) || !CanPrefill(w1) || (count == 3 && (w2 is null || !CanPrefill(w2)))) return false;
+        int k = w0.RowsWidth;
+        if (w1.RowsWidth != k || (count == 3 && w2!.RowsWidth != k)) return false;
+
+        Panel p0 = GetPanel(file, w0);
+        Panel p1 = GetPanel(file, w1);
+        Panel? p2 = count == 3 ? GetPanel(file, w2!) : null;
+        int padded = (m + 3) & ~3;
+        int nb = k / Qk.SuperBlock;
+        BlockQ8Kx4* q8 = RentQ8((nuint)((padded / 4) * nb * Qk.Q8Kx4Size));
+        float* src = x;
+        float* d0 = y0;
+        float* d1 = y1;
+        float* d2 = y2;
+        float* pad0 = null, pad1 = null, pad2 = null;
+        if (padded != m)
+        {
+            float* paddedX = RentPadX((nuint)((long)padded * k * sizeof(float)));
+            Buffer.MemoryCopy(x, paddedX, (long)padded * k * sizeof(float), (long)m * k * sizeof(float));
+            NativeMemory.Clear(paddedX + m * k, (nuint)((long)(padded - m) * k * sizeof(float)));
+            src = paddedX;
+            pad0 = RentPadY((nuint)((long)padded * w0.RowCount * sizeof(float)));
+            pad1 = RentPadY1((nuint)((long)padded * w1.RowCount * sizeof(float)));
+            d0 = pad0;
+            d1 = pad1;
+            if (count == 3)
+            {
+                pad2 = RentPadY2((nuint)((long)padded * w2!.RowCount * sizeof(float)));
+                d2 = pad2;
+            }
+        }
+
+        QuantizePrefill(src, q8, k, padded);
+        GemmPanel(p0, d0, w0.RowCount, q8, k, padded);
+        GemmPanel(p1, d1, w1.RowCount, q8, k, padded);
+        if (p2 != null) GemmPanel(p2, d2, w2!.RowCount, q8, k, padded);
+
+        if (padded != m)
+        {
+            Buffer.MemoryCopy(pad0, y0, (long)m * w0.RowCount * sizeof(float), (long)m * w0.RowCount * sizeof(float));
+            Buffer.MemoryCopy(pad1, y1, (long)m * w1.RowCount * sizeof(float), (long)m * w1.RowCount * sizeof(float));
+            if (count == 3)
+                Buffer.MemoryCopy(pad2, y2, (long)m * w2!.RowCount * sizeof(float), (long)m * w2!.RowCount * sizeof(float));
+        }
+        return true;
+    }
+
+    static bool CanPrefill(GgufTensor weight) =>
+        weight.Type is GgmlType.Q4_K or GgmlType.Q6_K
+        && weight.RowsWidth % Qk.SuperBlock == 0
+        && weight.RowCount % 8 == 0;
+
+    static void QuantizePrefill(float* src, BlockQ8Kx4* q8, int k, int padded)
+    {
+        int nb = k / Qk.SuperBlock;
+        int groups = padded / 4;
+        int workers = groups >= 4 ? Math.Min(RowWorkers.Count, groups) : 1;
+        if (workers <= 1)
+        {
+            for (int g = 0; g < groups; g++)
                 QuantizeQ8Kx4.Quantize4x8(src + g * 4 * k, q8 + g * nb, k);
-
-            int groups = n / 8;
-            int gemmCursor = 0;
-            int workers = n >= 64 ? Math.Min(RowWorkers.Count, groups) : 1;
-            void Body(int worker)
-            {
-                while (true)
-                {
-                    int g = Interlocked.Increment(ref gemmCursor) - 1;
-                    if (g >= groups) break;
-                    if (panel.Q4 != null)
-                        GemmQ4K.Gemm8x8(k, dst + g * 8, n, panel.Q4 + g * nb, q8, padded, 8, panel.Meta + g * nb);
-                    else
-                        GemmQ6K.Gemm8x8(k, dst + g * 8, n, panel.Q6 + g * nb, q8, padded, 8);
-                }
-            }
-
-            if (workers <= 1) Body(0);
-            else RowWorkers.Run(workers, Body);
-
-            if (padded != m)
-                Buffer.MemoryCopy(paddedY, y, (long)m * n * sizeof(float), (long)m * n * sizeof(float));
-            return true;
+            return;
         }
-        finally
+
+        int cursor = 0;
+        RowWorkers.Run(workers, _ =>
         {
-            if (paddedX != null) NativeMemory.Free(paddedX);
-            if (paddedY != null) NativeMemory.Free(paddedY);
+            while (true)
+            {
+                int g = Interlocked.Increment(ref cursor) - 1;
+                if (g >= groups) break;
+                QuantizeQ8Kx4.Quantize4x8(src + g * 4 * k, q8 + g * nb, k);
+            }
+        });
+    }
+
+    static void GemmPanel(Panel panel, float* dst, int n, BlockQ8Kx4* q8, int k, int padded)
+    {
+        int nb = k / Qk.SuperBlock;
+        int groups = n / 8;
+        int gemmCursor = 0;
+        int workers = n >= 64 ? Math.Min(RowWorkers.Count, groups) : 1;
+        void Body(int worker)
+        {
+            while (true)
+            {
+                int g = Interlocked.Increment(ref gemmCursor) - 1;
+                if (g >= groups) break;
+                if (panel.Q4 != null)
+                    GemmQ4K.Gemm8x8(k, dst + g * 8, n, panel.Q4 + g * nb, q8, padded, 8, panel.Meta + g * nb);
+                else
+                    GemmQ6K.Gemm8x8(k, dst + g * 8, n, panel.Q6 + g * nb, q8, padded, 8);
+            }
         }
+
+        if (workers <= 1) Body(0);
+        else RowWorkers.Run(workers, Body);
     }
 
 
@@ -90,13 +167,7 @@ internal static unsafe class PackedMatMul
         int n = weight.RowCount;
         if (k % Qk.SuperBlock != 0) return false;
 
-        int bytes = Q8K.RowBytes(k);
-        if (_gemvQ8Bytes < bytes)
-        {
-            if (_gemvQ8 != null) NativeMemory.Free(_gemvQ8);
-            _gemvQ8 = (BlockQ8K*)NativeMemory.Alloc((nuint)bytes);
-            _gemvQ8Bytes = bytes;
-        }
+        RentGemvQ8(k);
         Q8K.QuantizeRow(x, _gemvQ8, k);
 
         int nb = k / Qk.SuperBlock;
@@ -104,18 +175,7 @@ internal static unsafe class PackedMatMul
         int workers = n >= 64 ? Math.Min(RowWorkers.Count, n) : 1;
         void Range(int start, int end)
         {
-            if (weight.Type == GgmlType.Q4_K)
-            {
-                BlockQ4K* rows = (BlockQ4K*)data;
-                for (int row = start; row < end; row++)
-                    y[row] = VecDotQ4K.Dot(rows + row * nb, _gemvQ8, k);
-            }
-            else
-            {
-                BlockQ6K* rows = (BlockQ6K*)data;
-                for (int row = start; row < end; row++)
-                    y[row] = Q6K.Dot(rows + row * nb, _gemvQ8, k);
-            }
+            GemvRows(weight.Type, data, y, start, end, nb, k);
         }
 
         if (workers <= 1) Range(0, n);
@@ -131,6 +191,91 @@ internal static unsafe class PackedMatMul
         return true;
     }
 
+    static bool TryGemvShared(GgufFile file, float* x,
+        GgufTensor w0, float* y0, GgufTensor w1, float* y1, GgufTensor? w2, float* y2, int count)
+    {
+        if (!Simd.UseAvx2) return false;
+        if (!CanGemv(w0) || !CanGemv(w1) || (count == 3 && (w2 is null || !CanGemv(w2)))) return false;
+        int k = w0.RowsWidth;
+        if (w1.RowsWidth != k || (count == 3 && w2!.RowsWidth != k)) return false;
+
+        RentGemvQ8(k);
+        Q8K.QuantizeRow(x, _gemvQ8, k);
+        int total = w0.RowCount + w1.RowCount + (count == 3 ? w2!.RowCount : 0);
+        int workers = total >= 64 ? Math.Min(RowWorkers.Count, total) : 1;
+        void Body(int start, int end)
+        {
+            GemvSlice(file, w0, y0, 0, start, end, k);
+            GemvSlice(file, w1, y1, w0.RowCount, start, end, k);
+            if (count == 3) GemvSlice(file, w2!, y2, w0.RowCount + w1.RowCount, start, end, k);
+        }
+
+        if (workers <= 1) Body(0, total);
+        else
+        {
+            RowWorkers.Run(workers, worker =>
+            {
+                int start = (int)((long)worker * total / workers);
+                int end = (int)((long)(worker + 1) * total / workers);
+                Body(start, end);
+            });
+        }
+        return true;
+    }
+
+    static bool CanGemv(GgufTensor weight) =>
+        weight.Type is GgmlType.Q4_K or GgmlType.Q6_K && weight.RowsWidth % Qk.SuperBlock == 0;
+
+    static void GemvSlice(GgufFile file, GgufTensor weight, float* y, int offset, int start, int end, int k)
+    {
+        int localStart = Math.Max(start, offset) - offset;
+        int localEnd = Math.Min(end, offset + weight.RowCount) - offset;
+        if (localStart >= localEnd) return;
+        GemvRows(weight.Type, file.Data(weight), y, localStart, localEnd, k / Qk.SuperBlock, k);
+    }
+
+    static void GemvRows(GgmlType type, byte* data, float* y, int start, int end, int nb, int k)
+    {
+        if (type == GgmlType.Q4_K)
+        {
+            BlockQ4K* rows = (BlockQ4K*)data;
+            long rowBytes = (long)nb * sizeof(BlockQ4K);
+            for (int row = start; row < end; row++)
+            {
+                if (row + 1 < end) Prefetch(data + (row + 1) * rowBytes, rowBytes);
+                y[row] = VecDotQ4K.Dot(rows + row * nb, _gemvQ8, k);
+            }
+        }
+        else
+        {
+            BlockQ6K* rows = (BlockQ6K*)data;
+            long rowBytes = (long)nb * sizeof(BlockQ6K);
+            for (int row = start; row < end; row++)
+            {
+                if (row + 1 < end) Prefetch(data + (row + 1) * rowBytes, rowBytes);
+                y[row] = Q6K.Dot(rows + row * nb, _gemvQ8, k);
+            }
+        }
+    }
+
+    static void Prefetch(byte* row, long bytes)
+    {
+        if (!Sse.IsSupported) return;
+        for (long off = 0; off < bytes; off += 64)
+            Sse.Prefetch0(row + off);
+    }
+
+    static void RentGemvQ8(int k)
+    {
+        int bytes = Q8K.RowBytes(k);
+        if (_gemvQ8Bytes < bytes)
+        {
+            if (_gemvQ8 != null) NativeMemory.Free(_gemvQ8);
+            _gemvQ8 = (BlockQ8K*)NativeMemory.Alloc((nuint)bytes);
+            _gemvQ8Bytes = bytes;
+        }
+    }
+
     static BlockQ8Kx4* _prefillQ8;
     static nuint _prefillQ8Bytes;
 
@@ -143,6 +288,25 @@ internal static unsafe class PackedMatMul
             _prefillQ8Bytes = bytes;
         }
         return _prefillQ8;
+    }
+
+    static float* _padX, _padY, _padY1, _padY2;
+    static nuint _padXBytes, _padYBytes, _padY1Bytes, _padY2Bytes;
+
+    static float* RentPadX(nuint bytes) => RentPad(ref _padX, ref _padXBytes, bytes);
+    static float* RentPadY(nuint bytes) => RentPad(ref _padY, ref _padYBytes, bytes);
+    static float* RentPadY1(nuint bytes) => RentPad(ref _padY1, ref _padY1Bytes, bytes);
+    static float* RentPadY2(nuint bytes) => RentPad(ref _padY2, ref _padY2Bytes, bytes);
+
+    static float* RentPad(ref float* slot, ref nuint held, nuint bytes)
+    {
+        if (held < bytes)
+        {
+            if (slot != null) NativeMemory.Free(slot);
+            slot = (float*)NativeMemory.Alloc(bytes);
+            held = bytes;
+        }
+        return slot;
     }
 
     static Panel GetPanel(GgufFile file, GgufTensor weight)

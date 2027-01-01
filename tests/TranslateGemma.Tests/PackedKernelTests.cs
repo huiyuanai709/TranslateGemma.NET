@@ -17,6 +17,72 @@ public class PackedKernelTests
     }
 
     [Fact]
+    public void Shared_Prefill_Matches_Separate_Panel_Products()
+    {
+        string? path = ModelPath();
+        if (path is null) return;
+        using GgufFile file = GgufFile.Open(path);
+        GgufTensor gate = file.Require("blk.0.ffn_gate.weight");
+        GgufTensor up = file.Require("blk.0.ffn_up.weight");
+        const int m = 8;
+        int k = gate.RowsWidth;
+        float[] x = new float[m * k];
+        for (int i = 0; i < x.Length; i++) x[i] = MathF.Sin(i * 0.011f);
+        float[] gateSeparate = new float[m * gate.RowCount];
+        float[] upSeparate = new float[m * up.RowCount];
+        float[] gateShared = new float[gateSeparate.Length];
+        float[] upShared = new float[upSeparate.Length];
+        unsafe
+        {
+            fixed (float* xp = x)
+            fixed (float* gs = gateSeparate)
+            fixed (float* us = upSeparate)
+            fixed (float* gh = gateShared)
+            fixed (float* uh = upShared)
+            {
+                Assert.True(PackedMatMul.TryMul(file, gate, xp, m, gs));
+                Assert.True(PackedMatMul.TryMul(file, up, xp, m, us));
+                Assert.True(PackedMatMul.TryMulShared(file, xp, m, gate, gh, up, uh, null, null, 2));
+            }
+        }
+
+        Assert.Equal(gateSeparate, gateShared);
+        Assert.Equal(upSeparate, upShared);
+    }
+
+    [Fact]
+    public void Q6_Panel_Gemm_Matches_Scalar_Kernel()
+    {
+        const int k = 256;
+        const int n = 8;
+        const int m = 4;
+        unsafe
+        {
+            BlockQ6K* rows = stackalloc BlockQ6K[n];
+            for (int r = 0; r < n; r++)
+            {
+                rows[r].D = 0x3C00;
+                for (int i = 0; i < 16; i++) rows[r].Scales[i] = (sbyte)(1 + ((r + i) % 5));
+                for (int i = 0; i < 128; i++) rows[r].Ql[i] = (byte)(r * 17 + i * 3);
+                for (int i = 0; i < 64; i++) rows[r].Qh[i] = (byte)(r * 9 + i * 5);
+            }
+
+            BlockQ6Kx8* packed = stackalloc BlockQ6Kx8[1];
+            RepackQ6K.MakeBlockX8(rows, packed);
+            float* x = stackalloc float[m * k];
+            for (int i = 0; i < m * k; i++) x[i] = MathF.Cos(i * 0.013f);
+            BlockQ8Kx4* q8 = stackalloc BlockQ8Kx4[1];
+            QuantizeQ8Kx4.Quantize4x8(x, q8, k);
+            float* fast = stackalloc float[m * n];
+            float* scalar = stackalloc float[m * n];
+            GemmQ6K.Gemm8x8(k, fast, n, packed, q8, m, n);
+            GemmQ6K.GemmScalar(k, scalar, n, packed, q8, m, n);
+            for (int i = 0; i < m * n; i++)
+                Assert.True(MathF.Abs(fast[i] - scalar[i]) < 1e-2f, $"fast {fast[i]} scalar {scalar[i]} at {i}");
+        }
+    }
+
+    [Fact]
     public void Packed_Decode_Dots_Stay_Close_To_Float_Row_Dots()
     {
         string? path = ModelPath();
