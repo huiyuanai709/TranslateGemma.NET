@@ -328,26 +328,8 @@ public static unsafe class VecDotQ4K
             Vector512<short> scv = Vector512.Create(scDup, scDup);
             Vector512<int> sumi = Vector512<int>.Zero;
 
-            for (int m = 0; m < Qk.SuperBlock / 128; m++)
-            {
-                Vector512<short> scaleL = Avx512BW.PermuteVar32x16(scv, ScaleIdx512(4 * m + 0, 4 * m + 2));
-                Vector512<short> scaleH = Avx512BW.PermuteVar32x16(scv, ScaleIdx512(4 * m + 1, 4 * m + 3));
-
-                Vector512<byte> q4bits = Avx512F.LoadVector512(q4);
-                q4 += 64;
-                Vector512<byte> q4l = Avx512BW.And(q4bits, m4);
-                Vector512<byte> q4h = Avx512BW.And(Avx512BW.ShiftRightLogical(q4bits.AsUInt16(), 4).AsByte(), m4);
-
-                sbyte* a = q8 + m * 128;
-                Vector512<sbyte> q8l = Vector512.Create(Avx.LoadVector256(a), Avx.LoadVector256(a + 64));
-                Vector512<short> p16l = Avx512BW.MultiplyAddAdjacent(q4l, q8l);
-                Vector512<int> p32l = Avx512BW.MultiplyAddAdjacent(p16l, scaleL);
-
-                Vector512<sbyte> q8h = Vector512.Create(Avx.LoadVector256(a + 32), Avx.LoadVector256(a + 96));
-                Vector512<short> p16h = Avx512BW.MultiplyAddAdjacent(q4h, q8h);
-                Vector512<int> p32h = Avx512BW.MultiplyAddAdjacent(p16h, scaleH);
-                sumi = Avx512F.Add(sumi, Avx512F.Add(p32l, p32h));
-            }
+            sumi = Avx512F.Add(sumi, Dot128Avx512(q4, q8, scv, m4, 0));
+            sumi = Avx512F.Add(sumi, Dot128Avx512(q4 + 64, q8 + 128, scv, m4, 1));
 
             acc = Simd.UseFma
                 ? Avx512F.FusedMultiplyAdd(Avx512F.ConvertToVector512Single(sumi), Vector512.Create(d), acc)
@@ -357,6 +339,21 @@ public static unsafe class VecDotQ4K
         accMin = Sse.Add(accMin, Sse.MoveHighToLow(accMin, accMin));
         accMin = Sse.AddScalar(accMin, Sse.Shuffle(accMin, accMin, 0x55));
         return HorizontalSum(acc.GetLower() + acc.GetUpper()) + accMin.ToScalar();
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector512<int> Dot128Avx512(byte* q4, sbyte* q8, Vector512<short> scv, Vector512<byte> m4, int m)
+    {
+        Vector512<short> scaleL = Avx512BW.PermuteVar32x16(scv, ScaleIdx512(4 * m + 0, 4 * m + 2));
+        Vector512<short> scaleH = Avx512BW.PermuteVar32x16(scv, ScaleIdx512(4 * m + 1, 4 * m + 3));
+        Vector512<byte> q4bits = Avx512F.LoadVector512(q4);
+        Vector512<byte> q4l = Avx512BW.And(q4bits, m4);
+        Vector512<byte> q4h = Avx512BW.And(Avx512BW.ShiftRightLogical(q4bits.AsUInt16(), 4).AsByte(), m4);
+        Vector512<sbyte> q8l = Vector512.Create(Avx.LoadVector256(q8), Avx.LoadVector256(q8 + 64));
+        Vector512<int> p32l = Avx512BW.MultiplyAddAdjacent(Avx512BW.MultiplyAddAdjacent(q4l, q8l), scaleL);
+        Vector512<sbyte> q8h = Vector512.Create(Avx.LoadVector256(q8 + 32), Avx.LoadVector256(q8 + 96));
+        Vector512<int> p32h = Avx512BW.MultiplyAddAdjacent(Avx512BW.MultiplyAddAdjacent(q4h, q8h), scaleH);
+        return Avx512F.Add(p32l, p32h);
     }
 
     /// <summary>vpermw indices that replicate sub-block scales s0 (lo half) and s1 (hi half).</summary>

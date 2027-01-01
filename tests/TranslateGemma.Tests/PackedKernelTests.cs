@@ -51,6 +51,41 @@ public class PackedKernelTests
     }
 
     [Fact]
+    public void Q4_Panel_Gemm_Matches_Scalar_Kernel()
+    {
+        const int k = 256;
+        const int n = 8;
+        const int m = 4;
+        unsafe
+        {
+            BlockQ4K* rows = stackalloc BlockQ4K[n];
+            for (int r = 0; r < n; r++)
+            {
+                rows[r].D = 0x3C00;
+                rows[r].Dmin = 0x3800;
+                for (int i = 0; i < 12; i++) rows[r].Scales[i] = (byte)(r * 3 + i * 5);
+                for (int i = 0; i < 128; i++) rows[r].Qs[i] = (byte)(r * 11 + i * 7);
+            }
+
+            BlockQ4Kx8* packed = stackalloc BlockQ4Kx8[1];
+            BlockQ4Kx8Meta* meta = stackalloc BlockQ4Kx8Meta[1];
+            RepackQ4K.MakeBlockX8(rows, packed);
+            RepackQ4K.BuildMeta(rows, meta, k, n);
+
+            float* x = stackalloc float[m * k];
+            for (int i = 0; i < m * k; i++) x[i] = MathF.Sin(i * 0.019f);
+            BlockQ8Kx4* q8 = stackalloc BlockQ8Kx4[1];
+            QuantizeQ8Kx4.Quantize4x8(x, q8, k);
+            float* fast = stackalloc float[m * n];
+            float* scalar = stackalloc float[m * n];
+            GemmQ4K.Gemm8x8(k, fast, n, packed, q8, m, n, meta);
+            GemmQ4K.GemmScalar(k, scalar, n, packed, q8, m, n);
+            for (int i = 0; i < m * n; i++)
+                Assert.True(MathF.Abs(fast[i] - scalar[i]) < 1e-2f, $"fast {fast[i]} scalar {scalar[i]} at {i}");
+        }
+    }
+
+    [Fact]
     public void Q6_Panel_Gemm_Matches_Scalar_Kernel()
     {
         const int k = 256;

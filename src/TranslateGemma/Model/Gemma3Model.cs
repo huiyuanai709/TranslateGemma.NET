@@ -1,3 +1,6 @@
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 using TranslateGemma.Gguf;
 using TranslateGemma.Kernels;
 using TranslateGemma.Tokenizer;
@@ -38,6 +41,11 @@ internal sealed class Gemma3Model : IDisposable
     readonly float[] _gateBatch;
     readonly float[] _upBatch;
     readonly float[] _ffnBatch;
+    readonly float[] _ropeCosSwa;
+    readonly float[] _ropeSinSwa;
+    readonly float[] _ropeCosFull;
+    readonly float[] _ropeSinFull;
+    readonly float[][] _attendScores;
 
     public GemmaTokenizer Tokenizer => _tokenizer;
     public Gemma3Config Config => _cfg;
@@ -82,6 +90,32 @@ internal sealed class Gemma3Model : IDisposable
         _gateBatch = new float[maxContext * cfg.FeedForwardLength];
         _upBatch = new float[maxContext * cfg.FeedForwardLength];
         _ffnBatch = new float[maxContext * cfg.EmbeddingLength];
+
+        int half = cfg.KeyLength / 2;
+        _ropeCosSwa = new float[maxContext * half];
+        _ropeSinSwa = new float[maxContext * half];
+        _ropeCosFull = new float[maxContext * half];
+        _ropeSinFull = new float[maxContext * half];
+        FillRope(_ropeCosSwa, _ropeSinSwa, maxContext, cfg.KeyLength, cfg.RopeBaseSwa, cfg.RopeScaleSwa);
+        FillRope(_ropeCosFull, _ropeSinFull, maxContext, cfg.KeyLength, cfg.RopeBase, cfg.RopeScale);
+        _attendScores = new float[RowWorkers.Count][];
+        for (int i = 0; i < _attendScores.Length; i++)
+            _attendScores[i] = new float[maxContext];
+    }
+
+    static void FillRope(float[] cos, float[] sin, int maxContext, int dim, float freqBase, float freqScale)
+    {
+        int half = dim / 2;
+        for (int position = 0; position < maxContext; position++)
+        {
+            int row = position * half;
+            for (int i = 0; i < half; i++)
+            {
+                float freq = freqScale * position / MathF.Pow(freqBase, (2f * i) / dim);
+                cos[row + i] = MathF.Cos(freq);
+                sin[row + i] = MathF.Sin(freq);
+            }
+        }
     }
 
     public static Gemma3Model Load(string path, int maxContext)
@@ -159,8 +193,7 @@ internal sealed class Gemma3Model : IDisposable
                 layer.Store(i, _keyBatch.AsSpan(i * _cfg.KvWidth, _cfg.KvWidth), _valueBatch.AsSpan(i * _cfg.KvWidth, _cfg.KvWidth));
             }
 
-            for (int i = 0; i < m; i++)
-                Attend(layer, i, _queryBatch.AsSpan(i * _cfg.QueryWidth, _cfg.QueryWidth), _attnBatch.AsSpan(i * _cfg.QueryWidth, _cfg.QueryWidth), _scores);
+            AttendBatch(layer, m);
 
             QuantMatMul.Mul(_file, layer.O, _attnBatch, m, _attnOutBatch);
             for (int i = 0; i < m; i++)
@@ -226,31 +259,67 @@ internal sealed class Gemma3Model : IDisposable
     {
         int dim = _cfg.KeyLength;
         Span<float> tmp = stackalloc float[dim];
-        float baseFreq = sliding ? _cfg.RopeBaseSwa : _cfg.RopeBase;
-        float scale = sliding ? _cfg.RopeScaleSwa : _cfg.RopeScale;
+        float[] cosTable = sliding ? _ropeCosSwa : _ropeCosFull;
+        float[] sinTable = sliding ? _ropeSinSwa : _ropeSinFull;
+        int half = dim / 2;
+        int row = position * half;
         for (int h = 0; h < heads; h++)
         {
             Span<float> head = states.Slice(h * dim, dim);
             SimdOps.RmsNorm(head, norm, tmp, _cfg.RmsEps);
             tmp.CopyTo(head);
-            ApplyRope(head, position, baseFreq, scale);
+            ApplyRope(head, cosTable, sinTable, row, half);
         }
     }
 
-    static void ApplyRope(Span<float> head, int position, float freqBase, float freqScale)
+    static void ApplyRope(Span<float> head, float[] cosTable, float[] sinTable, int row, int half)
     {
-        int dim = head.Length;
-        int half = dim / 2;
-        for (int i = 0; i < half; i++)
+        int i = 0;
+        if (Avx.IsSupported && half >= 8)
         {
-            float freq = freqScale * position / MathF.Pow(freqBase, (2f * i) / dim);
-            float cos = MathF.Cos(freq);
-            float sin = MathF.Sin(freq);
+            ref float href = ref MemoryMarshal.GetReference(head);
+            ref float cref = ref cosTable[row];
+            ref float sref = ref sinTable[row];
+            for (; i <= half - 8; i += 8)
+            {
+                Vector256<float> x1 = Vector256.LoadUnsafe(ref href, (nuint)i);
+                Vector256<float> x2 = Vector256.LoadUnsafe(ref href, (nuint)(i + half));
+                Vector256<float> cos = Vector256.LoadUnsafe(ref cref, (nuint)i);
+                Vector256<float> sin = Vector256.LoadUnsafe(ref sref, (nuint)i);
+                Vector256<float> y1 = Avx.Subtract(Avx.Multiply(x1, cos), Avx.Multiply(x2, sin));
+                Vector256<float> y2 = Avx.Add(Avx.Multiply(x2, cos), Avx.Multiply(x1, sin));
+                y1.StoreUnsafe(ref href, (nuint)i);
+                y2.StoreUnsafe(ref href, (nuint)(i + half));
+            }
+        }
+
+        for (; i < half; i++)
+        {
+            float cos = cosTable[row + i];
+            float sin = sinTable[row + i];
             float x1 = head[i];
             float x2 = head[i + half];
             head[i] = x1 * cos - x2 * sin;
             head[i + half] = x2 * cos + x1 * sin;
         }
+    }
+
+    void AttendBatch(Layer layer, int tokens)
+    {
+        int workers = tokens >= 8 ? Math.Min(RowWorkers.Count, tokens) : 1;
+        if (workers <= 1)
+        {
+            for (int i = 0; i < tokens; i++)
+                Attend(layer, i, _queryBatch.AsSpan(i * _cfg.QueryWidth, _cfg.QueryWidth), _attnBatch.AsSpan(i * _cfg.QueryWidth, _cfg.QueryWidth), _scores);
+            return;
+        }
+
+        RowWorkers.Run(workers, worker =>
+        {
+            float[] scores = _attendScores[worker];
+            for (int i = worker; i < tokens; i += workers)
+                Attend(layer, i, _queryBatch.AsSpan(i * _cfg.QueryWidth, _cfg.QueryWidth), _attnBatch.AsSpan(i * _cfg.QueryWidth, _cfg.QueryWidth), scores);
+        });
     }
 
     void Attend(Layer layer, int position, ReadOnlySpan<float> query, Span<float> attn, float[] scores)
