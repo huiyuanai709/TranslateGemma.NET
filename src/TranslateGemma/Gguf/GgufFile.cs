@@ -48,9 +48,17 @@ internal sealed unsafe class GgufFile : IDisposable
     public IReadOnlyDictionary<string, object> Metadata { get; }
     public IReadOnlyDictionary<string, GgufTensor> Tensors { get; }
     public long DataOffset { get; }
+    public string Path { get; }
+    public long FileLength { get; }
+    public long LastWriteTicks { get; }
+
+    MemoryMappedFile? _panelMmf;
+    MemoryMappedViewAccessor? _panelView;
+    bool _panelPointer;
 
     GgufFile(MemoryMappedFile mmf, MemoryMappedViewAccessor view, byte* ptr, int version,
-        Dictionary<string, object> metadata, Dictionary<string, GgufTensor> tensors, long dataOffset)
+        Dictionary<string, object> metadata, Dictionary<string, GgufTensor> tensors, long dataOffset,
+        string path, long fileLength, long lastWriteTicks)
     {
         _mmf = mmf;
         _view = view;
@@ -59,6 +67,9 @@ internal sealed unsafe class GgufFile : IDisposable
         Metadata = metadata;
         Tensors = tensors;
         DataOffset = dataOffset;
+        Path = path;
+        FileLength = fileLength;
+        LastWriteTicks = lastWriteTicks;
     }
 
     public static GgufFile Open(string path)
@@ -74,7 +85,7 @@ internal sealed unsafe class GgufFile : IDisposable
         ptr += view.PointerOffset;
         try
         {
-            return Parse(mmf, view, ptr, info.Length);
+            return Parse(mmf, view, ptr, info);
         }
         catch
         {
@@ -85,8 +96,9 @@ internal sealed unsafe class GgufFile : IDisposable
         }
     }
 
-    static GgufFile Parse(MemoryMappedFile mmf, MemoryMappedViewAccessor view, byte* ptr, long fileLength)
+    static GgufFile Parse(MemoryMappedFile mmf, MemoryMappedViewAccessor view, byte* ptr, FileInfo info)
     {
+        long fileLength = info.Length;
         var reader = new Cursor(ptr, fileLength);
         if (reader.ReadU32() != 0x46554747) // "GGUF"
             throw new TranslateGemmaException("File is not a GGUF model.");
@@ -143,7 +155,16 @@ internal sealed unsafe class GgufFile : IDisposable
             };
         }
 
-        return new GgufFile(mmf, view, ptr, version, metadata, tensors, dataOffset);
+        return new GgufFile(mmf, view, ptr, version, metadata, tensors, dataOffset,
+            info.FullName, info.Length, info.LastWriteTimeUtc.Ticks);
+    }
+
+    /// <summary>Keeps the panel-cache mapping alive until this file is disposed.</summary>
+    public void HoldPanelMap(MemoryMappedFile mmf, MemoryMappedViewAccessor view)
+    {
+        _panelMmf = mmf;
+        _panelView = view;
+        _panelPointer = true;
     }
 
     public byte* Data(GgufTensor tensor) => _ptr + tensor.DataOffset;
@@ -218,6 +239,13 @@ internal sealed unsafe class GgufFile : IDisposable
         _view.SafeMemoryMappedViewHandle.ReleasePointer();
         _view.Dispose();
         _mmf.Dispose();
+        if (_panelPointer)
+        {
+            _panelView!.SafeMemoryMappedViewHandle.ReleasePointer();
+            _panelPointer = false;
+        }
+        _panelView?.Dispose();
+        _panelMmf?.Dispose();
     }
 
     static long Align(long value, uint alignment)

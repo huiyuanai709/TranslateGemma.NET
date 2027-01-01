@@ -13,6 +13,9 @@
 - GGUF 加载：F32、F16、BF16、Q8_0、Q4_K、Q5_K、Q6_K
 - 量化矩阵乘：预填充把 Q4_K 和 Q6_K 重排成 8 列面板，再用整数 GEMM 乘 Q8_K 激活；Q、K、V 共用一次激活量化，gate 和 up 也共用一次。在 AVX-512 VNNI 上，同一套对齐面板同时供给预填充和解码的 8 行、4 行和 1 行内核。其余情况解码走打包后的 Q4_K 和 Q6_K 点积，并在当前块前方预取几条缓存行。原来的浮点内核和 AVX-VNNI 仍作为回退
 - 提示前缀缓存：已加载的翻译器最多为四个语言对保留算过的指令提示，同一语言对的后续调用只计算源文本，输出与完整预填充一致。把 `TranslatorOptions.PromptCacheEntries` 设为 0 可关闭复用
+- 流式翻译：`TranslateStream` 在 token 到达时给出已解码文本。未完成的 UTF-8 序列会留在缓冲区里，各段拼接后与 `Translate` 相同
+- 磁盘面板缓存：重排后的 Q4_K 和 Q6_K 面板写入一次，下次加载直接映射。默认目录在模型缓存旁边。把 `TranslatorOptions.EnablePanelCache` 设为 false 则只在内存中重排
+- 每个翻译器拥有自己的矩阵乘暂存，`Dispose` 时释放。滑动窗口层只保留 1024 个 token 的 K/V 环形缓存，预填充工作缓冲按提示长度增长，而不是按完整上下文预分配
 - Gemma 3 4B 解码器：缩放词嵌入、RMSNorm、Q/K RMSNorm、缓存的 RoPE 表和 SIMD 旋转、按提示 token 并行的分组查询注意力和其他逐 token 预填充步骤、滑动窗口层、GeGLU
 - 从 GGUF 词表加载的 SentencePiece 分词
 - 官方文本对话模板，以及模板中的语言代码（含 WMT24++ 语言）
@@ -76,7 +79,9 @@ string german = translator.Translate("The workshop opens at eight.", "en", "de")
 string chinese = translator.Translate("The workshop opens at eight.", "en", "zh-Hans");
 ```
 
-`Translator.Load()` 在首次使用时下载默认权重。传入 GGUF 路径则跳过下载。同一个 translator 同一时间只给一个调用方使用。翻译器会保留最近语言对已经算过的指令提示。
+`Translator.Load()` 在首次使用时下载默认权重。传入 GGUF 路径则跳过下载。不同的 translator 可以同时运行；同一个 translator 同一时间仍只给一个调用方使用。翻译器会保留最近语言对已经算过的指令提示。`TranslateStream` 的文本与 `Translate` 相同，只是分成稳定的片段返回。
+
+面板缓存默认开启，常驻进程重启后可以直接映射重排后的权重。缓存文件记录格式版本、CPU 布局，以及模型大小和时间戳。截断或不匹配的文件会被忽略并重建。
 
 语言代码遵循官方对话模板。`zh_CN` 会解析为 `zh-Hans`，`en-US` 会解析为 `en`。
 
@@ -89,7 +94,7 @@ dotnet run --project src/TranslateGemma.Cli -c Release -- --quant q5 --from en -
 dotnet run --project src/TranslateGemma.Cli -c Release -- --list-languages
 ```
 
-`--model` 指定本地 GGUF。`--quant q4|q5|q8` 选择下载的量化文件。下载进度写到 stderr，译文写到 stdout。
+`--model` 指定本地 GGUF。`--quant q4|q5|q8` 选择下载的量化文件。`--stream` 在生成过程中输出译文。下载进度写到 stderr，译文写到 stdout。
 
 ## 结构
 

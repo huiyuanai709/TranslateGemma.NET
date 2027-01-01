@@ -28,6 +28,17 @@ public static class ModelStore
     /// <summary>Default quantized checkpoint. Q4_K_M keeps the download near 2.5 GB.</summary>
     public const string DefaultFileName = "translategemma-4b-it.Q4_K_M.gguf";
 
+    /// <summary>Directory for repacked panel caches, beside the model cache.</summary>
+    public static string PanelCacheDirectory
+    {
+        get
+        {
+            string models = CacheDirectory;
+            string? parent = Path.GetDirectoryName(models);
+            return Path.Combine(string.IsNullOrEmpty(parent) ? models : parent, "panels");
+        }
+    }
+
     /// <summary>Hugging Face source for the default and optional checkpoints.</summary>
     public const string HuggingFaceBase = "https://huggingface.co/mradermacher/translategemma-4b-it-GGUF/resolve/main/";
 

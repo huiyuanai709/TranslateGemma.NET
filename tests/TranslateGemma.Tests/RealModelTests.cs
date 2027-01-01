@@ -85,10 +85,15 @@ public class RealModelTests
             ("zh-Hans", "Good morning.", "早上好。"),
             ("fr", "Please close the door.", "Veuillez fermer la porte, s'il vous plaît."),
         ];
-        using Translator translator = Translator.Load(path, new TranslatorOptions { MaxContext = 256, MaxNewTokens = 64 });
+        using Translator translator = Translator.Load(path, new TranslatorOptions { MaxContext = 256, MaxNewTokens = 64, EnablePanelCache = false });
         for (int round = 0; round < 2; round++)
             foreach (var (to, text, expected) in cases)
+            {
                 Assert.Equal(expected, translator.Translate(text, "en", to));
+                string streamed = string.Concat(translator.TranslateStream(text, "en", to));
+                Assert.Equal(expected, streamed);
+                Assert.DoesNotContain('\uFFFD', streamed);
+            }
     }
 
     [Fact]

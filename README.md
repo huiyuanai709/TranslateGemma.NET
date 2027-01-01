@@ -13,6 +13,9 @@ Implemented:
 - GGUF loader for F32, F16, BF16, Q8_0, Q4_K, Q5_K, and Q6_K
 - Packed quantized matmul: prefill repacks Q4_K and Q6_K into 8-column panels and multiplies Q8_K activations with integer GEMM kernels; Q, K, and V share one quantized activation, and so do the gate and up projections. On AVX-512 VNNI the same aligned panels feed 8-row, 4-row, and 1-row kernels for both prefill and decode. Decode otherwise uses packed Q4_K and Q6_K dots and prefetches a few cache lines ahead of the current block. The earlier float and AVX-VNNI kernels stay as fallback
 - Prompt prefix cache: a warm translator keeps the evaluated instruction prompt for up to four language pairs, so a later call with the same pair only evaluates the source text. Output matches a full prefill. Set `TranslatorOptions.PromptCacheEntries` to 0 to turn reuse off
+- Streaming translation: `TranslateStream` yields decoded text as tokens arrive. Incomplete UTF-8 sequences stay buffered, and the concatenated chunks equal `Translate`
+- On-disk panel cache: repacked Q4_K and Q6_K panels are written once and mapped on the next load. The default directory is beside the model cache. Set `TranslatorOptions.EnablePanelCache` to false to pack in memory only
+- Each translator owns its matmul scratch, and `Dispose` frees it. Sliding-window layers keep a 1024-token K/V ring, and prefill work buffers grow to the prompt length instead of the full context
 - Gemma 3 4B decoder: scaled embeddings, RMSNorm, Q/K RMSNorm, cached RoPE tables with SIMD apply, grouped-query attention and the other per-token prefill steps parallel across prompt tokens, sliding-window layers, GeGLU
 - SentencePiece tokenizer from the GGUF vocabulary
 - Official text chat template and the template language codes, including the WMT24++ locales
@@ -76,7 +79,9 @@ string german = translator.Translate("The workshop opens at eight.", "en", "de")
 string chinese = translator.Translate("The workshop opens at eight.", "en", "zh-Hans");
 ```
 
-`Translator.Load()` downloads the default checkpoint on first use. Pass a GGUF path to skip the download. One translator should be used by one caller at a time. The translator keeps the evaluated instruction prompt for recent language pairs.
+`Translator.Load()` downloads the default checkpoint on first use. Pass a GGUF path to skip the download. Separate translators can run at the same time; one translator should still be used by one caller at a time. The translator keeps the evaluated instruction prompt for recent language pairs. `TranslateStream` returns the same text as `Translate`, split into stable pieces.
+
+The panel cache is on by default so a resident process restart can map the repacked weights. A cache file records the format version, the CPU layout, and the model size and timestamp. A truncated or mismatched file is ignored and rebuilt.
 
 Language codes follow the official chat template. `zh_CN` is accepted as `zh-Hans`, and `en-US` as `en`.
 
@@ -89,7 +94,7 @@ dotnet run --project src/TranslateGemma.Cli -c Release -- --quant q5 --from en -
 dotnet run --project src/TranslateGemma.Cli -c Release -- --list-languages
 ```
 
-`--model` points at a local GGUF file. `--quant q4|q5|q8` selects the downloaded checkpoint. Download progress is printed to stderr. The translation is printed to stdout.
+`--model` points at a local GGUF file. `--quant q4|q5|q8` selects the downloaded checkpoint. `--stream` prints the translation as it is generated. Download progress is printed to stderr. The translation is printed to stdout.
 
 ## Architecture
 

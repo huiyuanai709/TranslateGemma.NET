@@ -10,6 +10,7 @@ static int Usage()
     Console.Error.WriteLine("  --model <file.gguf>   use this checkpoint instead of the default Q4_K_M download");
     Console.Error.WriteLine("  --quant q4|q5|q8      choose the downloaded checkpoint (default q4)");
     Console.Error.WriteLine("  --max-tokens <n>      maximum generated tokens (default 512)");
+    Console.Error.WriteLine("  --stream              print the translation as it is generated");
     Console.Error.WriteLine("If text is omitted and stdin is redirected, the source text is read from stdin.");
     return 1;
 }
@@ -32,6 +33,7 @@ string? model = null;
 string? file = null;
 string quant = "q4";
 int maxTokens = 512;
+bool stream = false;
 var positional = new List<string>();
 
 for (int i = 0; i < args.Length; i++)
@@ -63,6 +65,9 @@ for (int i = 0; i < args.Length; i++)
         case "--max-tokens" when i + 1 < args.Length && int.TryParse(args[i + 1], out int parsed):
             maxTokens = parsed;
             i++;
+            break;
+        case "--stream":
+            stream = true;
             break;
         default:
             if (arg.StartsWith('-'))
@@ -97,8 +102,19 @@ if (model is null)
 try
 {
     using Translator translator = Translator.Load(model, new TranslatorOptions { MaxNewTokens = maxTokens });
-    string translated = translator.Translate(text, from, to);
-    Console.WriteLine(translated);
+    if (stream)
+    {
+        foreach (string piece in translator.TranslateStream(text, from, to))
+        {
+            Console.Write(piece);
+            Console.Out.Flush();
+        }
+        Console.WriteLine();
+    }
+    else
+    {
+        Console.WriteLine(translator.Translate(text, from, to));
+    }
     return 0;
 }
 catch (Exception ex)

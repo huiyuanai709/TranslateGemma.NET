@@ -124,6 +124,21 @@ internal sealed class GemmaTokenizer
         return Encoding.UTF8.GetString(bytes.ToArray());
     }
 
+    /// <summary>Appends the UTF-8 bytes that <see cref="Decode"/> would emit for one token.</summary>
+    public void AppendBytes(int id, List<byte> bytes, bool skipSpecial)
+    {
+        if ((uint)id >= (uint)_tokens.Length) return;
+        int type = _types[id];
+        if (skipSpecial && type is 3) return;
+        if (type == 6 && TryParseByteToken(_tokens[id], out byte b))
+        {
+            bytes.Add(b);
+            return;
+        }
+        string piece = _tokens[id].Replace(EscapedSpace, " ", StringComparison.Ordinal);
+        bytes.AddRange(Encoding.UTF8.GetBytes(piece));
+    }
+
     public bool IsEndOfGeneration(int id) => id == EosId || id == EndOfTurnId;
 
     List<Fragment> Partition(string text)

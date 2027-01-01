@@ -11,6 +11,9 @@ internal sealed unsafe class PackedPanel : IDisposable
     public BlockQ4Kx8Vnni* Q4Vnni { get; init; }
     public BlockQ6Kx8Vnni* Q6Vnni { get; init; }
 
+    /// <summary>Mapped panels point into a cache file and are released with that mapping.</summary>
+    public bool Mapped { get; init; }
+
     bool _disposed;
 
     /// <summary>Cache-line aligned, so vector loads of the weights never split a line.</summary>
@@ -21,6 +24,7 @@ internal sealed unsafe class PackedPanel : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        if (Mapped) return;
         NativeMemory.AlignedFree(Q4);
         NativeMemory.AlignedFree(Meta);
         NativeMemory.AlignedFree(Q6);
