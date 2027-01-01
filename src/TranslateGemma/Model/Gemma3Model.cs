@@ -180,38 +180,38 @@ internal sealed class Gemma3Model : IDisposable
         {
             cancellationToken.ThrowIfCancellationRequested();
             Layer layer = _layers[layerIndex];
-            for (int i = 0; i < m; i++)
-                SimdOps.RmsNorm(_hiddenBatch.AsSpan(i * hidden, hidden), layer.AttnNorm, _normBatch.AsSpan(i * hidden, hidden), _cfg.RmsEps);
+            ParallelTokens(m, i =>
+                SimdOps.RmsNorm(_hiddenBatch.AsSpan(i * hidden, hidden), layer.AttnNorm, _normBatch.AsSpan(i * hidden, hidden), _cfg.RmsEps));
 
             QuantMatMul.MulShared(_file, _normBatch, m, layer.Q, _queryBatch, layer.K, _keyBatch, layer.V, _valueBatch);
 
-            for (int i = 0; i < m; i++)
+            ParallelTokens(m, i =>
             {
                 ApplyHeadNormAndRope(_queryBatch.AsSpan(i * _cfg.QueryWidth, _cfg.QueryWidth), layer.QNorm, _cfg.HeadCount, i, layer.Sliding);
                 ApplyHeadNormAndRope(_keyBatch.AsSpan(i * _cfg.KvWidth, _cfg.KvWidth), layer.KNorm, _cfg.HeadCountKv, i, layer.Sliding);
                 SimdOps.Scale(_queryBatch.AsSpan(i * _cfg.QueryWidth, _cfg.QueryWidth), _cfg.AttentionScale);
                 layer.Store(i, _keyBatch.AsSpan(i * _cfg.KvWidth, _cfg.KvWidth), _valueBatch.AsSpan(i * _cfg.KvWidth, _cfg.KvWidth));
-            }
+            });
 
             AttendBatch(layer, m);
 
             QuantMatMul.Mul(_file, layer.O, _attnBatch, m, _attnOutBatch);
-            for (int i = 0; i < m; i++)
+            ParallelTokens(m, i =>
             {
                 SimdOps.RmsNorm(_attnOutBatch.AsSpan(i * hidden, hidden), layer.AttnPostNorm, _normBatch.AsSpan(i * hidden, hidden), _cfg.RmsEps);
                 SimdOps.Add(_hiddenBatch.AsSpan(i * hidden, hidden), _normBatch.AsSpan(i * hidden, hidden));
                 SimdOps.RmsNorm(_hiddenBatch.AsSpan(i * hidden, hidden), layer.FfnNorm, _normBatch.AsSpan(i * hidden, hidden), _cfg.RmsEps);
-            }
+            });
 
             QuantMatMul.MulShared(_file, _normBatch, m, layer.Gate, _gateBatch, layer.Up, _upBatch);
-            for (int i = 0; i < m; i++)
-                SimdOps.GeluTanhMul(_gateBatch.AsSpan(i * _cfg.FeedForwardLength, _cfg.FeedForwardLength), _upBatch.AsSpan(i * _cfg.FeedForwardLength, _cfg.FeedForwardLength));
+            ParallelTokens(m, i =>
+                SimdOps.GeluTanhMul(_gateBatch.AsSpan(i * _cfg.FeedForwardLength, _cfg.FeedForwardLength), _upBatch.AsSpan(i * _cfg.FeedForwardLength, _cfg.FeedForwardLength)));
             QuantMatMul.Mul(_file, layer.Down, _gateBatch, m, _ffnBatch);
-            for (int i = 0; i < m; i++)
+            ParallelTokens(m, i =>
             {
                 SimdOps.RmsNorm(_ffnBatch.AsSpan(i * hidden, hidden), layer.FfnPostNorm, _normBatch.AsSpan(i * hidden, hidden), _cfg.RmsEps);
                 SimdOps.Add(_hiddenBatch.AsSpan(i * hidden, hidden), _normBatch.AsSpan(i * hidden, hidden));
-            }
+            });
         }
 
         _hiddenBatch.AsSpan((m - 1) * hidden, hidden).CopyTo(_hidden);
@@ -302,6 +302,22 @@ internal sealed class Gemma3Model : IDisposable
             head[i] = x1 * cos - x2 * sin;
             head[i + half] = x2 * cos + x1 * sin;
         }
+    }
+
+    static void ParallelTokens(int tokens, Action<int> body)
+    {
+        int workers = tokens >= 8 ? Math.Min(RowWorkers.Count, tokens) : 1;
+        if (workers <= 1)
+        {
+            for (int i = 0; i < tokens; i++) body(i);
+            return;
+        }
+
+        RowWorkers.Run(workers, worker =>
+        {
+            for (int i = worker; i < tokens; i += workers)
+                body(i);
+        });
     }
 
     void AttendBatch(Layer layer, int tokens)

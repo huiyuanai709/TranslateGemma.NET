@@ -31,7 +31,7 @@ internal static unsafe class QuantMatMul
         fixed (float* xp = x)
         fixed (float* yp = y)
         {
-            if (Packed.PackedMatMul.TryMul(file, weight, xp, m, yp))
+            if (Packed.PackedMatMul.TryMul(file, weight, xp, m, yp, x.Length, y.Length))
                 return;
         }
 
@@ -96,7 +96,7 @@ internal static unsafe class QuantMatMul
         fixed (float* p1 = y1)
         fixed (float* p2 = y2)
         {
-            if (Packed.PackedMatMul.TryMulShared(file, xp, m, w0, p0, w1, p1, w2, p2, count))
+            if (Packed.PackedMatMul.TryMulShared(file, xp, m, w0, p0, w1, p1, w2, p2, count, x.Length, y0.Length, y1.Length, y2.Length))
                 return;
         }
 

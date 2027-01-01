@@ -51,6 +51,41 @@ public class PackedKernelTests
     }
 
     [Fact]
+    public void Padded_Prefill_In_Place_Matches_Copied_Tail()
+    {
+        string? path = ModelPath();
+        if (path is null) return;
+        using GgufFile file = GgufFile.Open(path);
+        GgufTensor weight = file.Require("blk.0.attn_q.weight");
+        const int m = 5;
+        int padded = 8;
+        int k = weight.RowsWidth;
+        int n = weight.RowCount;
+        float[] tightX = new float[m * k];
+        float[] wideX = new float[padded * k];
+        for (int i = 0; i < tightX.Length; i++)
+        {
+            tightX[i] = MathF.Sin(i * 0.017f);
+            wideX[i] = tightX[i];
+        }
+        float[] tightY = new float[m * n];
+        float[] wideY = new float[padded * n];
+        unsafe
+        {
+            fixed (float* tx = tightX)
+            fixed (float* wx = wideX)
+            fixed (float* ty = tightY)
+            fixed (float* wy = wideY)
+            {
+                Assert.True(PackedMatMul.TryMul(file, weight, tx, m, ty, tightX.Length, tightY.Length));
+                Assert.True(PackedMatMul.TryMul(file, weight, wx, m, wy, wideX.Length, wideY.Length));
+            }
+        }
+
+        Assert.Equal(tightY, wideY.AsSpan(0, tightY.Length).ToArray());
+    }
+
+    [Fact]
     public void Q4_Panel_Gemm_Matches_Scalar_Kernel()
     {
         const int k = 256;

@@ -12,7 +12,7 @@ Implemented:
 
 - GGUF loader for F32, F16, BF16, Q8_0, Q4_K, Q5_K, and Q6_K
 - Packed quantized matmul: prefill repacks Q4_K and Q6_K into 8-column panels and multiplies Q8_K activations with integer GEMM kernels; Q, K, and V share one quantized activation, and so do the gate and up projections. Decode uses packed Q4_K and Q6_K dots and prefetches the next weight row. The earlier float and AVX-VNNI kernels stay as fallback
-- Gemma 3 4B decoder: scaled embeddings, RMSNorm, Q/K RMSNorm, cached RoPE tables with SIMD apply, grouped-query attention parallel across prompt tokens, sliding-window layers, GeGLU
+- Gemma 3 4B decoder: scaled embeddings, RMSNorm, Q/K RMSNorm, cached RoPE tables with SIMD apply, grouped-query attention and the other per-token prefill steps parallel across prompt tokens, sliding-window layers, GeGLU
 - SentencePiece tokenizer from the GGUF vocabulary
 - Official text chat template and the template language codes, including the WMT24++ locales
 - Greedy decoding
@@ -43,10 +43,10 @@ On the development machine, greedy decoding of the Q4_K_M file matched llama.cpp
 | Source | Output | Wall time |
 | --- | --- | --- |
 | en → de, `The workshop opens at eight.` | `Die Veranstaltung beginnt um 8 Uhr.` | 3.3 s |
-| en → zh-Hans, `Good morning.` | `早上好。` | 2.9 s |
-| en → fr, `Please close the door.` | `Veuillez fermer la porte, s'il vous plaît.` | 3.7 s |
+| en → zh-Hans, `Good morning.` | `早上好。` | 2.8 s |
+| en → fr, `Please close the door.` | `Veuillez fermer la porte, s'il vous plaît.` | 3.8 s |
 
-Those wall times include process start, model load, and a one-time weight repack of about 1.4 s. After the model is already loaded, the same prompts took about 1.6 s, 1.1 s, and 2.0 s.
+Those wall times include process start, model load, and a one-time weight repack of about 1.4 s. After the model is already loaded, the same prompts took about 1.5 s, 1.1 s, and 1.9 s.
 
 The German sentence keeps the time and changes "workshop opens" to "event begins". That wording is what this Q4_K_M file produced in both runtimes. These checks compare implementations. They are not a quality evaluation.
 
