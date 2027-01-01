@@ -81,16 +81,11 @@ public static unsafe partial class GemmQ4K
                         Vector512<short> i1 = Vector512<short>.Zero;
                         Vector512<short> i2 = Vector512<short>.Zero;
                         Vector512<short> i3 = Vector512<short>.Zero;
-                        for (int s = 0; s < 4; s++)
-                        {
-                            Vector512<byte> r = Avx512BW.And(Avx512F.LoadVector512(q), m4b);
-                            i0 = Avx512BW.Add(i0, Avx512BW.MultiplyAddAdjacent(r, Vector512.Create(a[0]).AsSByte()));
-                            i1 = Avx512BW.Add(i1, Avx512BW.MultiplyAddAdjacent(r, Vector512.Create(a[1]).AsSByte()));
-                            i2 = Avx512BW.Add(i2, Avx512BW.MultiplyAddAdjacent(r, Vector512.Create(a[2]).AsSByte()));
-                            i3 = Avx512BW.Add(i3, Avx512BW.MultiplyAddAdjacent(r, Vector512.Create(a[3]).AsSByte()));
-                            q += 64;
-                            a += 4;
-                        }
+                        AccumLow(q, a, m4b, ref i0, ref i1, ref i2, ref i3);
+                        AccumLow(q + 64, a + 4, m4b, ref i0, ref i1, ref i2, ref i3);
+                        AccumLow(q + 128, a + 8, m4b, ref i0, ref i1, ref i2, ref i3);
+                        AccumLow(q + 192, a + 12, m4b, ref i0, ref i1, ref i2, ref i3);
+                        a += 16;
 
                         Vector256<short> scLo = Avx.LoadVector256(sc);
                         Vector512<short> scLo512 = Avx512BW.PermuteVar32x16(Vector512.Create(scLo, scLo), scIdx);
@@ -99,22 +94,15 @@ public static unsafe partial class GemmQ4K
                         j2 = Avx512F.Add(j2, Avx512BW.MultiplyAddAdjacent(i2, scLo512));
                         j3 = Avx512F.Add(j3, Avx512BW.MultiplyAddAdjacent(i3, scLo512));
 
-                        q = qs;
                         i0 = Vector512<short>.Zero;
                         i1 = Vector512<short>.Zero;
                         i2 = Vector512<short>.Zero;
                         i3 = Vector512<short>.Zero;
-                        for (int s = 0; s < 4; s++)
-                        {
-                            Vector512<byte> r = Avx512BW.And(
-                                Avx512BW.ShiftRightLogical(Avx512F.LoadVector512(q).AsUInt16(), 4).AsByte(), m4b);
-                            i0 = Avx512BW.Add(i0, Avx512BW.MultiplyAddAdjacent(r, Vector512.Create(a[0]).AsSByte()));
-                            i1 = Avx512BW.Add(i1, Avx512BW.MultiplyAddAdjacent(r, Vector512.Create(a[1]).AsSByte()));
-                            i2 = Avx512BW.Add(i2, Avx512BW.MultiplyAddAdjacent(r, Vector512.Create(a[2]).AsSByte()));
-                            i3 = Avx512BW.Add(i3, Avx512BW.MultiplyAddAdjacent(r, Vector512.Create(a[3]).AsSByte()));
-                            q += 64;
-                            a += 4;
-                        }
+                        AccumHigh(qs, a, m4b, ref i0, ref i1, ref i2, ref i3);
+                        AccumHigh(qs + 64, a + 4, m4b, ref i0, ref i1, ref i2, ref i3);
+                        AccumHigh(qs + 128, a + 8, m4b, ref i0, ref i1, ref i2, ref i3);
+                        AccumHigh(qs + 192, a + 12, m4b, ref i0, ref i1, ref i2, ref i3);
+                        a += 16;
 
                         Vector256<short> scHi = Avx.LoadVector256(sc + 16);
                         Vector512<short> scHi512 = Avx512BW.PermuteVar32x16(Vector512.Create(scHi, scHi), scIdx);
@@ -167,6 +155,29 @@ public static unsafe partial class GemmQ4K
                 Avx.Store(dst + (y * 4 + 3) * ldc + x * 8, Avx.Subtract(acc3, min3));
             }
         }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void AccumLow(byte* q, long* a, Vector512<byte> m4b,
+        ref Vector512<short> i0, ref Vector512<short> i1, ref Vector512<short> i2, ref Vector512<short> i3)
+    {
+        Vector512<byte> r = Avx512BW.And(Avx512F.LoadVector512(q), m4b);
+        i0 = Avx512BW.Add(i0, Avx512BW.MultiplyAddAdjacent(r, Vector512.Create(a[0]).AsSByte()));
+        i1 = Avx512BW.Add(i1, Avx512BW.MultiplyAddAdjacent(r, Vector512.Create(a[1]).AsSByte()));
+        i2 = Avx512BW.Add(i2, Avx512BW.MultiplyAddAdjacent(r, Vector512.Create(a[2]).AsSByte()));
+        i3 = Avx512BW.Add(i3, Avx512BW.MultiplyAddAdjacent(r, Vector512.Create(a[3]).AsSByte()));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void AccumHigh(byte* q, long* a, Vector512<byte> m4b,
+        ref Vector512<short> i0, ref Vector512<short> i1, ref Vector512<short> i2, ref Vector512<short> i3)
+    {
+        Vector512<byte> r = Avx512BW.And(
+            Avx512BW.ShiftRightLogical(Avx512F.LoadVector512(q).AsUInt16(), 4).AsByte(), m4b);
+        i0 = Avx512BW.Add(i0, Avx512BW.MultiplyAddAdjacent(r, Vector512.Create(a[0]).AsSByte()));
+        i1 = Avx512BW.Add(i1, Avx512BW.MultiplyAddAdjacent(r, Vector512.Create(a[1]).AsSByte()));
+        i2 = Avx512BW.Add(i2, Avx512BW.MultiplyAddAdjacent(r, Vector512.Create(a[2]).AsSByte()));
+        i3 = Avx512BW.Add(i3, Avx512BW.MultiplyAddAdjacent(r, Vector512.Create(a[3]).AsSByte()));
     }
 
     /// <summary>Fold doubled-column dwords [c0,c0,c1,c1,…,c7,c7] to natural [c0..c7].</summary>

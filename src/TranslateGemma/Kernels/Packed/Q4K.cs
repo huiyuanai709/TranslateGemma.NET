@@ -19,6 +19,7 @@ public static unsafe class Q4K
         min = (byte)((scales[j + 4] >> 4) | ((scales[j] >> 6) << 4));
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static void UnpackScales(byte* packed, uint* utmp)
     {
         const uint kmask1 = 0x3f3f3f3f;
