@@ -16,7 +16,7 @@ internal static unsafe class PackedMatMul
     internal static long RepackTicks;
     internal static int RepackCount;
 
-    public static bool TryMul(GgufFile file, GgufTensor weight, float* x, int m, float* y)
+    public static bool TryMul(GgufFile file, GgufTensor weight, float* x, int m, float* y, int xFloats = 0, int yFloats = 0)
     {
         if (m == 1) return TryGemv(file, weight, x, y);
         if (m < 2 || !Simd.UsePanels) return false;
@@ -28,31 +28,21 @@ internal static unsafe class PackedMatMul
         Panel panel = GetPanel(file, weight);
         int padded = (m + 3) & ~3;
         int nb = k / Qk.SuperBlock;
-        nuint actBytes = (nuint)((padded / 4) * nb * Qk.Q8Kx4Size);
-        BlockQ8Kx4* q8 = RentQ8(actBytes);
-        float* src = x;
-        float* dst = y;
-        float* paddedY = null;
-        if (padded != m)
-        {
-            float* paddedX = RentPadX((nuint)((long)padded * k * sizeof(float)));
-            paddedY = RentPadY((nuint)((long)padded * n * sizeof(float)));
-            Buffer.MemoryCopy(x, paddedX, (long)padded * k * sizeof(float), (long)m * k * sizeof(float));
-            NativeMemory.Clear(paddedX + m * k, (nuint)((long)(padded - m) * k * sizeof(float)));
-            src = paddedX;
-            dst = paddedY;
-        }
+        BlockQ8Kx4* q8 = RentQ8((nuint)((padded / 4) * nb * Qk.Q8Kx4Size));
+        float* src = PrepareInput(x, xFloats, m, k, padded);
+        float* dst = PrepareOutput(y, yFloats, m, n, padded, slot: 0);
 
         QuantizePrefill(src, q8, k, padded);
         GemmPanel(panel, dst, n, q8, k, padded);
 
-        if (padded != m)
-            Buffer.MemoryCopy(paddedY, y, (long)m * n * sizeof(float), (long)m * n * sizeof(float));
+        if (dst != y)
+            Buffer.MemoryCopy(dst, y, (long)m * n * sizeof(float), (long)m * n * sizeof(float));
         return true;
     }
 
     public static bool TryMulShared(GgufFile file, float* x, int m,
-        GgufTensor w0, float* y0, GgufTensor w1, float* y1, GgufTensor? w2, float* y2, int count)
+        GgufTensor w0, float* y0, GgufTensor w1, float* y1, GgufTensor? w2, float* y2, int count,
+        int xFloats = 0, int y0Floats = 0, int y1Floats = 0, int y2Floats = 0)
     {
         if (m == 1) return TryGemvShared(file, x, w0, y0, w1, y1, w2, y2, count);
         if (m < 2 || !Simd.UsePanels) return false;
@@ -66,41 +56,45 @@ internal static unsafe class PackedMatMul
         int padded = (m + 3) & ~3;
         int nb = k / Qk.SuperBlock;
         BlockQ8Kx4* q8 = RentQ8((nuint)((padded / 4) * nb * Qk.Q8Kx4Size));
-        float* src = x;
-        float* d0 = y0;
-        float* d1 = y1;
-        float* d2 = y2;
-        float* pad0 = null, pad1 = null, pad2 = null;
-        if (padded != m)
-        {
-            float* paddedX = RentPadX((nuint)((long)padded * k * sizeof(float)));
-            Buffer.MemoryCopy(x, paddedX, (long)padded * k * sizeof(float), (long)m * k * sizeof(float));
-            NativeMemory.Clear(paddedX + m * k, (nuint)((long)(padded - m) * k * sizeof(float)));
-            src = paddedX;
-            pad0 = RentPadY((nuint)((long)padded * w0.RowCount * sizeof(float)));
-            pad1 = RentPadY1((nuint)((long)padded * w1.RowCount * sizeof(float)));
-            d0 = pad0;
-            d1 = pad1;
-            if (count == 3)
-            {
-                pad2 = RentPadY2((nuint)((long)padded * w2!.RowCount * sizeof(float)));
-                d2 = pad2;
-            }
-        }
+        float* src = PrepareInput(x, xFloats, m, k, padded);
+        float* d0 = PrepareOutput(y0, y0Floats, m, w0.RowCount, padded, slot: 0);
+        float* d1 = PrepareOutput(y1, y1Floats, m, w1.RowCount, padded, slot: 1);
+        float* d2 = count == 3 ? PrepareOutput(y2, y2Floats, m, w2!.RowCount, padded, slot: 2) : null;
 
         QuantizePrefill(src, q8, k, padded);
         GemmPanel(p0, d0, w0.RowCount, q8, k, padded);
         GemmPanel(p1, d1, w1.RowCount, q8, k, padded);
         if (p2 != null) GemmPanel(p2, d2, w2!.RowCount, q8, k, padded);
 
-        if (padded != m)
-        {
-            Buffer.MemoryCopy(pad0, y0, (long)m * w0.RowCount * sizeof(float), (long)m * w0.RowCount * sizeof(float));
-            Buffer.MemoryCopy(pad1, y1, (long)m * w1.RowCount * sizeof(float), (long)m * w1.RowCount * sizeof(float));
-            if (count == 3)
-                Buffer.MemoryCopy(pad2, y2, (long)m * w2!.RowCount * sizeof(float), (long)m * w2!.RowCount * sizeof(float));
-        }
+        if (d0 != y0)
+            Buffer.MemoryCopy(d0, y0, (long)m * w0.RowCount * sizeof(float), (long)m * w0.RowCount * sizeof(float));
+        if (d1 != y1)
+            Buffer.MemoryCopy(d1, y1, (long)m * w1.RowCount * sizeof(float), (long)m * w1.RowCount * sizeof(float));
+        if (count == 3 && d2 != y2)
+            Buffer.MemoryCopy(d2, y2, (long)m * w2!.RowCount * sizeof(float), (long)m * w2!.RowCount * sizeof(float));
         return true;
+    }
+
+    static float* PrepareInput(float* x, int xFloats, int m, int k, int padded)
+    {
+        if (padded == m) return x;
+        if (xFloats >= padded * k)
+        {
+            NativeMemory.Clear(x + (long)m * k, (nuint)((long)(padded - m) * k * sizeof(float)));
+            return x;
+        }
+
+        float* paddedX = RentPadX((nuint)((long)padded * k * sizeof(float)));
+        Buffer.MemoryCopy(x, paddedX, (long)padded * k * sizeof(float), (long)m * k * sizeof(float));
+        NativeMemory.Clear(paddedX + (long)m * k, (nuint)((long)(padded - m) * k * sizeof(float)));
+        return paddedX;
+    }
+
+    static float* PrepareOutput(float* y, int yFloats, int m, int n, int padded, int slot)
+    {
+        if (padded == m || yFloats >= padded * n) return y;
+        nuint bytes = (nuint)((long)padded * n * sizeof(float));
+        return slot == 0 ? RentPadY(bytes) : slot == 1 ? RentPadY1(bytes) : RentPadY2(bytes);
     }
 
     static bool CanPrefill(GgufTensor weight) =>
