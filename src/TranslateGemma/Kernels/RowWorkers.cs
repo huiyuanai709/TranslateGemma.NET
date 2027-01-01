@@ -5,11 +5,17 @@ namespace TranslateGemma.Kernels;
 /// </summary>
 internal static class RowWorkers
 {
+    /// <summary>
+    /// Decode dispatches about 137 short jobs per token. Spinning across the gap between two of them
+    /// (the wait yields, and gives up after a millisecond or so) is cheaper than a kernel sleep and wake.
+    /// </summary>
+    const int SpinCount = 2000;
+
     static readonly int WorkerCount = Math.Max(1, Environment.ProcessorCount);
     static readonly ManualResetEventSlim[] Ready = CreateEvents();
     static readonly Thread[] Threads = Start();
     static int KeepAlive => Threads.Length;
-    static readonly ManualResetEventSlim Done = new(false);
+    static readonly ManualResetEventSlim Done = new(false, SpinCount);
     static Action<int>? _job;
     static int _workers;
     static int _finished;
@@ -33,7 +39,7 @@ internal static class RowWorkers
     static ManualResetEventSlim[] CreateEvents()
     {
         var events = new ManualResetEventSlim[WorkerCount];
-        for (int i = 0; i < events.Length; i++) events[i] = new ManualResetEventSlim(false);
+        for (int i = 0; i < events.Length; i++) events[i] = new ManualResetEventSlim(false, SpinCount);
         return events;
     }
 
