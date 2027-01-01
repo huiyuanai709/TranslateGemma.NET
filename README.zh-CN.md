@@ -11,7 +11,8 @@
 已实现：
 
 - GGUF 加载：F32、F16、BF16、Q8_0、Q4_K、Q5_K、Q6_K
-- 量化矩阵乘：预填充把 Q4_K 和 Q6_K 重排成 8 列面板，再用整数 GEMM 乘 Q8_K 激活；Q、K、V 共用一次激活量化，gate 和 up 也共用一次。解码走打包后的 Q4_K 和 Q6_K 点积，并预取下一行权重。原来的浮点内核和 AVX-VNNI 仍作为回退
+- 量化矩阵乘：预填充把 Q4_K 和 Q6_K 重排成 8 列面板，再用整数 GEMM 乘 Q8_K 激活；Q、K、V 共用一次激活量化，gate 和 up 也共用一次。在 AVX-512 VNNI 上，同一套对齐面板同时供给预填充和解码的 8 行、4 行和 1 行内核。其余情况解码走打包后的 Q4_K 和 Q6_K 点积，并在当前块前方预取几条缓存行。原来的浮点内核和 AVX-VNNI 仍作为回退
+- 提示前缀缓存：已加载的翻译器最多为四个语言对保留算过的指令提示，同一语言对的后续调用只计算源文本，输出与完整预填充一致。把 `TranslatorOptions.PromptCacheEntries` 设为 0 可关闭复用
 - Gemma 3 4B 解码器：缩放词嵌入、RMSNorm、Q/K RMSNorm、缓存的 RoPE 表和 SIMD 旋转、按提示 token 并行的分组查询注意力和其他逐 token 预填充步骤、滑动窗口层、GeGLU
 - 从 GGUF 词表加载的 SentencePiece 分词
 - 官方文本对话模板，以及模板中的语言代码（含 WMT24++ 语言）
@@ -42,11 +43,11 @@
 
 | 输入 | 输出 | 耗时 |
 | --- | --- | --- |
-| en → de，`The workshop opens at eight.` | `Die Veranstaltung beginnt um 8 Uhr.` | 3.3 秒 |
-| en → zh-Hans，`Good morning.` | `早上好。` | 2.8 秒 |
-| en → fr，`Please close the door.` | `Veuillez fermer la porte, s'il vous plaît.` | 3.8 秒 |
+| en → de，`The workshop opens at eight.` | `Die Veranstaltung beginnt um 8 Uhr.` | 2.8 秒 |
+| en → zh-Hans，`Good morning.` | `早上好。` | 2.5 秒 |
+| en → fr，`Please close the door.` | `Veuillez fermer la porte, s'il vous plaît.` | 3.1 秒 |
 
-这些耗时包含进程启动、模型加载，以及大约 1.4 秒的一次性权重重排。模型已经加载后，同样三句大约是 1.5 秒、1.1 秒和 1.9 秒。
+这些耗时是 AVX-512 VNNI 机器上冷启动命令行的中位数，包含进程启动、模型加载，以及大约 1.3 秒的一次性权重重排。模型已经加载后，同样三句大约是 1.0 秒、0.7 秒和 1.4 秒。再次调用并复用指令提示时，大约是 0.6 秒、0.3 秒和 0.9 秒。
 
 德语这句保留了时间，但把 workshop opens 写成了 event begins。这是该 Q4_K_M 文件在两个运行时里给出的原文。这些检查比较的是实现是否一致，不是翻译质量评估。
 
@@ -75,7 +76,7 @@ string german = translator.Translate("The workshop opens at eight.", "en", "de")
 string chinese = translator.Translate("The workshop opens at eight.", "en", "zh-Hans");
 ```
 
-`Translator.Load()` 在首次使用时下载默认权重。传入 GGUF 路径则跳过下载。同一个 translator 同一时间只给一个调用方使用。
+`Translator.Load()` 在首次使用时下载默认权重。传入 GGUF 路径则跳过下载。同一个 translator 同一时间只给一个调用方使用。翻译器会保留最近语言对已经算过的指令提示。
 
 语言代码遵循官方对话模板。`zh_CN` 会解析为 `zh-Hans`，`en-US` 会解析为 `en`。
 
@@ -112,10 +113,11 @@ dotnet test TranslateGemma.slnx -c Release
 
 单元测试覆盖 GGUF 读取、量化块、SIMD 点积、分词、对话模板、语言代码和下载缓存。测试不会下载数 GB 的权重。真实翻译需要模型文件，另行运行。
 
-x64 上对命令行做 Native AOT 发布：
+x64 上对命令行做 Native AOT 发布。默认指令集是 `avx2`。在有 AVX-512 VNNI 的机器上，可以用 `avx512v3` 发布：
 
 ```bash
 dotnet publish src/TranslateGemma.Cli -c Release -r linux-x64 -p:PublishAot=true
+dotnet publish src/TranslateGemma.Cli -c Release -r linux-x64 -p:PublishAot=true -p:IlcInstructionSet=avx512v3
 ```
 
 ## 许可

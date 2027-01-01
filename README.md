@@ -11,7 +11,8 @@ The library loads a GGUF checkpoint, keeps weights packed, and runs the Gemma 3 
 Implemented:
 
 - GGUF loader for F32, F16, BF16, Q8_0, Q4_K, Q5_K, and Q6_K
-- Packed quantized matmul: prefill repacks Q4_K and Q6_K into 8-column panels and multiplies Q8_K activations with integer GEMM kernels; Q, K, and V share one quantized activation, and so do the gate and up projections. Decode uses packed Q4_K and Q6_K dots and prefetches the next weight row. The earlier float and AVX-VNNI kernels stay as fallback
+- Packed quantized matmul: prefill repacks Q4_K and Q6_K into 8-column panels and multiplies Q8_K activations with integer GEMM kernels; Q, K, and V share one quantized activation, and so do the gate and up projections. On AVX-512 VNNI the same aligned panels feed 8-row, 4-row, and 1-row kernels for both prefill and decode. Decode otherwise uses packed Q4_K and Q6_K dots and prefetches a few cache lines ahead of the current block. The earlier float and AVX-VNNI kernels stay as fallback
+- Prompt prefix cache: a warm translator keeps the evaluated instruction prompt for up to four language pairs, so a later call with the same pair only evaluates the source text. Output matches a full prefill. Set `TranslatorOptions.PromptCacheEntries` to 0 to turn reuse off
 - Gemma 3 4B decoder: scaled embeddings, RMSNorm, Q/K RMSNorm, cached RoPE tables with SIMD apply, grouped-query attention and the other per-token prefill steps parallel across prompt tokens, sliding-window layers, GeGLU
 - SentencePiece tokenizer from the GGUF vocabulary
 - Official text chat template and the template language codes, including the WMT24++ locales
@@ -42,11 +43,11 @@ On the development machine, greedy decoding of the Q4_K_M file matched llama.cpp
 
 | Source | Output | Wall time |
 | --- | --- | --- |
-| en → de, `The workshop opens at eight.` | `Die Veranstaltung beginnt um 8 Uhr.` | 3.3 s |
-| en → zh-Hans, `Good morning.` | `早上好。` | 2.8 s |
-| en → fr, `Please close the door.` | `Veuillez fermer la porte, s'il vous plaît.` | 3.8 s |
+| en → de, `The workshop opens at eight.` | `Die Veranstaltung beginnt um 8 Uhr.` | 2.8 s |
+| en → zh-Hans, `Good morning.` | `早上好。` | 2.5 s |
+| en → fr, `Please close the door.` | `Veuillez fermer la porte, s'il vous plaît.` | 3.1 s |
 
-Those wall times include process start, model load, and a one-time weight repack of about 1.4 s. After the model is already loaded, the same prompts took about 1.5 s, 1.1 s, and 1.9 s.
+Those wall times are medians of a cold CLI process on an AVX-512 VNNI machine. They include process start, model load, and a one-time weight repack of about 1.3 s. After the model is already loaded, the same prompts took about 1.0 s, 0.7 s, and 1.4 s. A later call that reuses the instruction prompt took about 0.6 s, 0.3 s, and 0.9 s.
 
 The German sentence keeps the time and changes "workshop opens" to "event begins". That wording is what this Q4_K_M file produced in both runtimes. These checks compare implementations. They are not a quality evaluation.
 
@@ -75,7 +76,7 @@ string german = translator.Translate("The workshop opens at eight.", "en", "de")
 string chinese = translator.Translate("The workshop opens at eight.", "en", "zh-Hans");
 ```
 
-`Translator.Load()` downloads the default checkpoint on first use. Pass a GGUF path to skip the download. One translator should be used by one caller at a time.
+`Translator.Load()` downloads the default checkpoint on first use. Pass a GGUF path to skip the download. One translator should be used by one caller at a time. The translator keeps the evaluated instruction prompt for recent language pairs.
 
 Language codes follow the official chat template. `zh_CN` is accepted as `zh-Hans`, and `en-US` as `en`.
 
@@ -112,10 +113,11 @@ dotnet test TranslateGemma.slnx -c Release
 
 Unit tests cover the GGUF reader, quantization blocks, SIMD dot products, the tokenizer, the chat template, language codes, and the download cache. They do not download the multi-gigabyte checkpoint. A real translation run is separate and needs the model file.
 
-Native AOT publish of the CLI, on x64:
+Native AOT publish of the CLI, on x64. The default instruction set is `avx2`. On a machine with AVX-512 VNNI, publish with `avx512v3`:
 
 ```bash
 dotnet publish src/TranslateGemma.Cli -c Release -r linux-x64 -p:PublishAot=true
+dotnet publish src/TranslateGemma.Cli -c Release -r linux-x64 -p:PublishAot=true -p:IlcInstructionSet=avx512v3
 ```
 
 ## License
