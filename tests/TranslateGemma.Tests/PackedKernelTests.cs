@@ -4,13 +4,14 @@ using TranslateGemma.Kernels.Packed;
 
 namespace TranslateGemma.Tests;
 
+[Collection(NativeKernelCollection.Name)]
 public class PackedKernelTests
 {
     [Fact]
     public void Packed_Q4_And_Q6_Prefill_Match_Float_Row_Dots()
     {
         string? path = ModelPath();
-        if (path is null) return;
+        if (path is null || !Simd.UsePanels) return;
         using GgufFile file = GgufFile.Open(path);
         CheckPrefill(file, file.Require("blk.0.attn_q.weight"), 8);
         CheckPrefill(file, file.Require("blk.0.ffn_down.weight"), 8);
@@ -20,7 +21,7 @@ public class PackedKernelTests
     public void Shared_Prefill_Matches_Separate_Panel_Products()
     {
         string? path = ModelPath();
-        if (path is null) return;
+        if (path is null || !Simd.UsePanels) return;
         using GgufFile file = GgufFile.Open(path);
         GgufTensor gate = file.Require("blk.0.ffn_gate.weight");
         GgufTensor up = file.Require("blk.0.ffn_up.weight");
@@ -54,7 +55,7 @@ public class PackedKernelTests
     public void Padded_Prefill_In_Place_Matches_Copied_Tail()
     {
         string? path = ModelPath();
-        if (path is null) return;
+        if (path is null || !Simd.UsePanels) return;
         using GgufFile file = GgufFile.Open(path);
         GgufTensor weight = file.Require("blk.0.attn_q.weight");
         const int m = 5;
@@ -156,7 +157,7 @@ public class PackedKernelTests
     public void Packed_Decode_Dots_Stay_Close_To_Float_Row_Dots()
     {
         string? path = ModelPath();
-        if (path is null) return;
+        if (path is null || !Simd.UsePanels) return;
         using GgufFile file = GgufFile.Open(path);
         CheckDecode(file, file.Require("blk.0.attn_q.weight"));
         CheckDecode(file, file.Require("token_embd.weight"));

@@ -74,5 +74,23 @@ internal static class RowWorkers
         }
     }
 
+    /// <summary>Runs <paramref name="body"/> for every index, handing out one at a time.</summary>
+    public static void RunItems(int items, int minimum, Action<int> body)
+    {
+        int workers = items >= minimum ? Math.Min(WorkerCount, items) : 1;
+        if (workers <= 1)
+        {
+            for (int i = 0; i < items; i++) body(i);
+            return;
+        }
+
+        int cursor = 0;
+        Run(workers, _ =>
+        {
+            for (int i = Interlocked.Increment(ref cursor) - 1; i < items; i = Interlocked.Increment(ref cursor) - 1)
+                body(i);
+        });
+    }
+
     static readonly object Gate = new();
 }

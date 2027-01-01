@@ -10,7 +10,6 @@ namespace TranslateGemma.Kernels.Packed;
 /// </summary>
 internal static unsafe class PackedMatMul
 {
-    static readonly Dictionary<nint, Panel> Panels = new();
     static readonly object Gate = new();
 
     internal static long RepackTicks;
@@ -25,7 +24,7 @@ internal static unsafe class PackedMatMul
         int n = weight.RowCount;
         if (k % Qk.SuperBlock != 0 || n % 8 != 0) return false;
 
-        Panel panel = GetPanel(file, weight);
+        PackedPanel panel = GetPanel(file, weight);
         int padded = (m + 3) & ~3;
         int nb = k / Qk.SuperBlock;
         BlockQ8Kx4* q8 = RentQ8((nuint)((padded / 4) * nb * Qk.Q8Kx4Size));
@@ -50,9 +49,9 @@ internal static unsafe class PackedMatMul
         int k = w0.RowsWidth;
         if (w1.RowsWidth != k || (count == 3 && w2!.RowsWidth != k)) return false;
 
-        Panel p0 = GetPanel(file, w0);
-        Panel p1 = GetPanel(file, w1);
-        Panel? p2 = count == 3 ? GetPanel(file, w2!) : null;
+        PackedPanel p0 = GetPanel(file, w0);
+        PackedPanel p1 = GetPanel(file, w1);
+        PackedPanel? p2 = count == 3 ? GetPanel(file, w2!) : null;
         int padded = (m + 3) & ~3;
         int nb = k / Qk.SuperBlock;
         BlockQ8Kx4* q8 = RentQ8((nuint)((padded / 4) * nb * Qk.Q8Kx4Size));
@@ -126,7 +125,7 @@ internal static unsafe class PackedMatMul
         });
     }
 
-    static void GemmPanel(Panel panel, float* dst, int n, BlockQ8Kx4* q8, int k, int padded)
+    static void GemmPanel(PackedPanel panel, float* dst, int n, BlockQ8Kx4* q8, int k, int padded)
     {
         int nb = k / Qk.SuperBlock;
         int groups = n / 8;
@@ -303,22 +302,22 @@ internal static unsafe class PackedMatMul
         return slot;
     }
 
-    static Panel GetPanel(GgufFile file, GgufTensor weight)
+    static PackedPanel GetPanel(GgufFile file, GgufTensor weight)
     {
-        nint key = (nint)file.Data(weight);
+        if (weight.Panel is { } existing) return existing;
         lock (Gate)
         {
-            if (Panels.TryGetValue(key, out Panel? existing)) return existing;
+            if (weight.Panel is { } raced) return raced;
             long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
-            Panel created = Pack(file, weight);
+            PackedPanel created = Pack(file, weight);
             RepackTicks += System.Diagnostics.Stopwatch.GetTimestamp() - t0;
             RepackCount++;
-            Panels[key] = created;
+            weight.Panel = created;
             return created;
         }
     }
 
-    static Panel Pack(GgufFile file, GgufTensor weight)
+    static PackedPanel Pack(GgufFile file, GgufTensor weight)
     {
         int k = weight.RowsWidth;
         int n = weight.RowCount;
@@ -326,10 +325,10 @@ internal static unsafe class PackedMatMul
         int groups = n / 8;
         if (weight.Type == GgmlType.Q4_K)
         {
-            BlockQ4Kx8* packed = (BlockQ4Kx8*)NativeMemory.Alloc((nuint)(groups * nb * sizeof(BlockQ4Kx8)));
-            BlockQ4Kx8Meta* meta = (BlockQ4Kx8Meta*)NativeMemory.Alloc((nuint)(groups * nb * sizeof(BlockQ4Kx8Meta)));
+            BlockQ4Kx8* packed = PackedPanel.Alloc<BlockQ4Kx8>(groups, nb);
+            BlockQ4Kx8Meta* meta = PackedPanel.Alloc<BlockQ4Kx8Meta>(groups, nb);
             BlockQ4K* src = (BlockQ4K*)file.Data(weight);
-            ParallelGroups(groups, g =>
+            RowWorkers.RunItems(groups, minimum: 2, g =>
             {
                 BlockQ4K* tmp = stackalloc BlockQ4K[8];
                 for (int b = 0; b < nb; b++)
@@ -340,12 +339,12 @@ internal static unsafe class PackedMatMul
                 }
                 RepackQ4K.BuildMeta(src + g * 8 * nb, meta + g * nb, k, 8);
             });
-            return new Panel { Q4 = packed, Meta = meta };
+            return new PackedPanel { Q4 = packed, Meta = meta };
         }
 
-        BlockQ6Kx8* q6 = (BlockQ6Kx8*)NativeMemory.Alloc((nuint)(groups * nb * sizeof(BlockQ6Kx8)));
+        BlockQ6Kx8* q6 = PackedPanel.Alloc<BlockQ6Kx8>(groups, nb);
         BlockQ6K* q6src = (BlockQ6K*)file.Data(weight);
-        ParallelGroups(groups, g =>
+        RowWorkers.RunItems(groups, minimum: 2, g =>
         {
             BlockQ6K* tmp = stackalloc BlockQ6K[8];
             for (int b = 0; b < nb; b++)
@@ -355,34 +354,6 @@ internal static unsafe class PackedMatMul
                 RepackQ6K.MakeBlockX8(tmp, q6 + g * nb + b);
             }
         });
-        return new Panel { Q6 = q6 };
-    }
-
-    static void ParallelGroups(int groups, Action<int> body)
-    {
-        int workers = Math.Min(RowWorkers.Count, Math.Max(1, groups));
-        if (workers == 1)
-        {
-            for (int g = 0; g < groups; g++) body(g);
-            return;
-        }
-
-        int cursor = 0;
-        RowWorkers.Run(workers, _ =>
-        {
-            while (true)
-            {
-                int g = Interlocked.Increment(ref cursor) - 1;
-                if (g >= groups) break;
-                body(g);
-            }
-        });
-    }
-
-    sealed class Panel
-    {
-        public BlockQ4Kx8* Q4;
-        public BlockQ4Kx8Meta* Meta;
-        public BlockQ6Kx8* Q6;
+        return new PackedPanel { Q6 = q6 };
     }
 }
