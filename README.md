@@ -11,7 +11,7 @@ The library loads a GGUF checkpoint, keeps weights packed, and runs the Gemma 3 
 Implemented:
 
 - GGUF loader for F32, F16, BF16, Q8_0, Q4_K, Q5_K, and Q6_K
-- Packed quantized matmul: weights are dequantized one row at a time, then dotted with AVX-512 or AVX2/FMA
+- Packed quantized matmul: decode dots Q4_K and Q6_K rows in SIMD registers; prefill dequantizes an eight-row panel and multiplies it with an AVX-512 kernel that reuses each weight across four tokens, with an AVX2/FMA path
 - Gemma 3 4B decoder: scaled embeddings, RMSNorm, Q/K RMSNorm, RoPE, grouped-query attention, sliding-window layers, GeGLU
 - SentencePiece tokenizer from the GGUF vocabulary
 - Official text chat template and the template language codes, including the WMT24++ locales
@@ -42,9 +42,9 @@ On the development machine, greedy decoding of the Q4_K_M file matched llama.cpp
 
 | Source | Output | Wall time |
 | --- | --- | --- |
-| en → de, `The workshop opens at eight.` | `Die Veranstaltung beginnt um 8 Uhr.` | 84 s |
-| en → zh-Hans, `Good morning.` | `早上好。` | matched llama.cpp |
-| en → fr, `Please close the door.` | `Veuillez fermer la porte, s'il vous plaît.` | matched llama.cpp |
+| en → de, `The workshop opens at eight.` | `Die Veranstaltung beginnt um 8 Uhr.` | 5.0 s |
+| en → zh-Hans, `Good morning.` | `早上好。` | 4.1 s |
+| en → fr, `Please close the door.` | `Veuillez fermer la porte, s'il vous plaît.` | 5.9 s |
 
 The German sentence keeps the time and changes "workshop opens" to "event begins". That wording is what this Q4_K_M file produced in both runtimes. These checks compare implementations. They are not a quality evaluation.
 

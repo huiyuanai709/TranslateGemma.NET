@@ -28,6 +28,17 @@ internal sealed class Gemma3Model : IDisposable
     readonly float[] _scores;
     readonly float[] _logits;
 
+    readonly float[] _hiddenBatch;
+    readonly float[] _normBatch;
+    readonly float[] _queryBatch;
+    readonly float[] _keyBatch;
+    readonly float[] _valueBatch;
+    readonly float[] _attnBatch;
+    readonly float[] _attnOutBatch;
+    readonly float[] _gateBatch;
+    readonly float[] _upBatch;
+    readonly float[] _ffnBatch;
+
     public GemmaTokenizer Tokenizer => _tokenizer;
     public Gemma3Config Config => _cfg;
 
@@ -60,6 +71,17 @@ internal sealed class Gemma3Model : IDisposable
         _ffn = new float[cfg.EmbeddingLength];
         _scores = new float[maxContext];
         _logits = new float[cfg.VocabSize];
+
+        _hiddenBatch = new float[maxContext * cfg.EmbeddingLength];
+        _normBatch = new float[maxContext * cfg.EmbeddingLength];
+        _queryBatch = new float[maxContext * cfg.QueryWidth];
+        _keyBatch = new float[maxContext * cfg.KvWidth];
+        _valueBatch = new float[maxContext * cfg.KvWidth];
+        _attnBatch = new float[maxContext * cfg.QueryWidth];
+        _attnOutBatch = new float[maxContext * cfg.EmbeddingLength];
+        _gateBatch = new float[maxContext * cfg.FeedForwardLength];
+        _upBatch = new float[maxContext * cfg.FeedForwardLength];
+        _ffnBatch = new float[maxContext * cfg.EmbeddingLength];
     }
 
     public static Gemma3Model Load(string path, int maxContext)
@@ -93,11 +115,7 @@ internal sealed class Gemma3Model : IDisposable
             throw new TranslateGemmaException($"Prompt plus generation exceeds the context limit of {_maxContext} tokens.");
 
         ResetCache();
-        for (int i = 0; i < prompt.Count; i++)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            Forward(prompt[i], i, computeLogits: i == prompt.Count - 1);
-        }
+        Prefill(prompt, cancellationToken);
 
         var generated = new List<int>();
         int position = prompt.Count;
@@ -112,6 +130,63 @@ internal sealed class Gemma3Model : IDisposable
             position++;
         }
         return generated;
+    }
+
+    void Prefill(IReadOnlyList<int> prompt, CancellationToken cancellationToken)
+    {
+        int m = prompt.Count;
+        int hidden = _cfg.EmbeddingLength;
+        for (int i = 0; i < m; i++)
+        {
+            QuantMatMul.Embed(_file, _embedding, prompt[i], _hiddenBatch.AsSpan(i * hidden, hidden));
+            SimdOps.Scale(_hiddenBatch.AsSpan(i * hidden, hidden), _cfg.EmbedScale);
+        }
+
+        for (int layerIndex = 0; layerIndex < _layers.Length; layerIndex++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            Layer layer = _layers[layerIndex];
+            for (int i = 0; i < m; i++)
+                SimdOps.RmsNorm(_hiddenBatch.AsSpan(i * hidden, hidden), layer.AttnNorm, _normBatch.AsSpan(i * hidden, hidden), _cfg.RmsEps);
+
+            QuantMatMul.Mul(_file, layer.Q, _normBatch, m, _queryBatch);
+            QuantMatMul.Mul(_file, layer.K, _normBatch, m, _keyBatch);
+            QuantMatMul.Mul(_file, layer.V, _normBatch, m, _valueBatch);
+
+            for (int i = 0; i < m; i++)
+            {
+                ApplyHeadNormAndRope(_queryBatch.AsSpan(i * _cfg.QueryWidth, _cfg.QueryWidth), layer.QNorm, _cfg.HeadCount, i, layer.Sliding);
+                ApplyHeadNormAndRope(_keyBatch.AsSpan(i * _cfg.KvWidth, _cfg.KvWidth), layer.KNorm, _cfg.HeadCountKv, i, layer.Sliding);
+                SimdOps.Scale(_queryBatch.AsSpan(i * _cfg.QueryWidth, _cfg.QueryWidth), _cfg.AttentionScale);
+                layer.Store(i, _keyBatch.AsSpan(i * _cfg.KvWidth, _cfg.KvWidth), _valueBatch.AsSpan(i * _cfg.KvWidth, _cfg.KvWidth));
+            }
+
+            for (int i = 0; i < m; i++)
+                Attend(layer, i, _queryBatch.AsSpan(i * _cfg.QueryWidth, _cfg.QueryWidth), _attnBatch.AsSpan(i * _cfg.QueryWidth, _cfg.QueryWidth), _scores);
+
+            QuantMatMul.Mul(_file, layer.O, _attnBatch, m, _attnOutBatch);
+            for (int i = 0; i < m; i++)
+            {
+                SimdOps.RmsNorm(_attnOutBatch.AsSpan(i * hidden, hidden), layer.AttnPostNorm, _normBatch.AsSpan(i * hidden, hidden), _cfg.RmsEps);
+                SimdOps.Add(_hiddenBatch.AsSpan(i * hidden, hidden), _normBatch.AsSpan(i * hidden, hidden));
+                SimdOps.RmsNorm(_hiddenBatch.AsSpan(i * hidden, hidden), layer.FfnNorm, _normBatch.AsSpan(i * hidden, hidden), _cfg.RmsEps);
+            }
+
+            QuantMatMul.Mul(_file, layer.Gate, _normBatch, m, _gateBatch);
+            QuantMatMul.Mul(_file, layer.Up, _normBatch, m, _upBatch);
+            for (int i = 0; i < m; i++)
+                SimdOps.GeluTanhMul(_gateBatch.AsSpan(i * _cfg.FeedForwardLength, _cfg.FeedForwardLength), _upBatch.AsSpan(i * _cfg.FeedForwardLength, _cfg.FeedForwardLength));
+            QuantMatMul.Mul(_file, layer.Down, _gateBatch, m, _ffnBatch);
+            for (int i = 0; i < m; i++)
+            {
+                SimdOps.RmsNorm(_ffnBatch.AsSpan(i * hidden, hidden), layer.FfnPostNorm, _normBatch.AsSpan(i * hidden, hidden), _cfg.RmsEps);
+                SimdOps.Add(_hiddenBatch.AsSpan(i * hidden, hidden), _normBatch.AsSpan(i * hidden, hidden));
+            }
+        }
+
+        _hiddenBatch.AsSpan((m - 1) * hidden, hidden).CopyTo(_hidden);
+        SimdOps.RmsNorm(_hidden, _outputNorm, _normed, _cfg.RmsEps);
+        QuantMatMul.Mul(_file, _embedding, _normed, 1, _logits);
     }
 
     void Forward(int token, int position, bool computeLogits)
@@ -133,7 +208,7 @@ internal sealed class Gemma3Model : IDisposable
             SimdOps.Scale(_query, _cfg.AttentionScale);
 
             layer.Store(position, _key, _value);
-            Attend(layer, position);
+            Attend(layer, position, _query, _attn, _scores);
 
             QuantMatMul.Mul(_file, layer.O, _attn, 1, _attnOut);
             SimdOps.RmsNorm(_attnOut, layer.AttnPostNorm, _normed, _cfg.RmsEps);
@@ -184,7 +259,7 @@ internal sealed class Gemma3Model : IDisposable
         }
     }
 
-    void Attend(Layer layer, int position)
+    void Attend(Layer layer, int position, ReadOnlySpan<float> query, Span<float> attn, float[] scores)
     {
         int dim = _cfg.KeyLength;
         int heads = _cfg.HeadCount;
@@ -194,26 +269,23 @@ internal sealed class Gemma3Model : IDisposable
         if (layer.Sliding && _cfg.SlidingWindow > 0)
             windowStart = Math.Max(0, position - _cfg.SlidingWindow + 1);
 
-        _attn.AsSpan().Clear();
+        attn.Clear();
         for (int h = 0; h < heads; h++)
         {
             int kv = h / group;
-            ReadOnlySpan<float> q = _query.AsSpan(h * dim, dim);
+            ReadOnlySpan<float> q = query.Slice(h * dim, dim);
             int count = position - windowStart + 1;
             for (int t = 0; t < count; t++)
             {
                 int pos = windowStart + t;
-                ReadOnlySpan<float> k = layer.KeyAt(pos, kv, dim);
-                _scores[t] = SimdOps.Dot(q, k);
+                scores[t] = SimdOps.Dot(q, layer.KeyAt(pos, kv, dim));
             }
-            SimdOps.Softmax(_scores.AsSpan(0, count));
-            Span<float> dst = _attn.AsSpan(h * dim, dim);
+            SimdOps.Softmax(scores.AsSpan(0, count));
+            Span<float> dst = attn.Slice(h * dim, dim);
             for (int t = 0; t < count; t++)
             {
                 int pos = windowStart + t;
-                ReadOnlySpan<float> v = layer.ValueAt(pos, kv, dim);
-                float w = _scores[t];
-                for (int d = 0; d < dim; d++) dst[d] += w * v[d];
+                SimdOps.AddScaled(dst, layer.ValueAt(pos, kv, dim), scores[t]);
             }
         }
     }

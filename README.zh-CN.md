@@ -11,7 +11,7 @@
 已实现：
 
 - GGUF 加载：F32、F16、BF16、Q8_0、Q4_K、Q5_K、Q6_K
-- 量化矩阵乘：每次反量化一行权重，再用 AVX-512 或 AVX2/FMA 做点积
+- 量化矩阵乘：解码时在 SIMD 寄存器里展开 Q4_K 和 Q6_K 并点积；预填充先反量化八行权重，再用 AVX-512 内核让每次权重加载覆盖四个 token，并提供 AVX2/FMA 路径
 - Gemma 3 4B 解码器：缩放词嵌入、RMSNorm、Q/K RMSNorm、RoPE、分组查询注意力、滑动窗口层、GeGLU
 - 从 GGUF 词表加载的 SentencePiece 分词
 - 官方文本对话模板，以及模板中的语言代码（含 WMT24++ 语言）
@@ -42,9 +42,9 @@
 
 | 输入 | 输出 | 耗时 |
 | --- | --- | --- |
-| en → de，`The workshop opens at eight.` | `Die Veranstaltung beginnt um 8 Uhr.` | 84 秒 |
-| en → zh-Hans，`Good morning.` | `早上好。` | 与 llama.cpp 一致 |
-| en → fr，`Please close the door.` | `Veuillez fermer la porte, s'il vous plaît.` | 与 llama.cpp 一致 |
+| en → de，`The workshop opens at eight.` | `Die Veranstaltung beginnt um 8 Uhr.` | 5.0 秒 |
+| en → zh-Hans，`Good morning.` | `早上好。` | 4.1 秒 |
+| en → fr，`Please close the door.` | `Veuillez fermer la porte, s'il vous plaît.` | 5.9 秒 |
 
 德语这句保留了时间，但把 workshop opens 写成了 event begins。这是该 Q4_K_M 文件在两个运行时里给出的原文。这些检查比较的是实现是否一致，不是翻译质量评估。
 

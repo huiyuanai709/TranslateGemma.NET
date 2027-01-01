@@ -1,14 +1,15 @@
-using System.Buffers;
 using TranslateGemma.Gguf;
 
 namespace TranslateGemma.Kernels;
 
 /// <summary>
-/// Matrix-vector and thin matrix-matrix products against packed GGML weights.
-/// Weights stay quantized. Each output row is dequantized into a scratch panel and dotted with SIMD.
+/// Matrix products against packed GGML weights.
+/// Each worker dequantizes a panel of rows once, then a SIMD microkernel multiplies that panel by every token.
 /// </summary>
 internal static unsafe class QuantMatMul
 {
+    [ThreadStatic] static float[]? _scratch;
+
     /// <summary>
     /// y[m, n] = x[m, k] * W^T, where W is stored as n rows of length k (ggml ne = [k, n]).
     /// </summary>
@@ -20,45 +21,83 @@ internal static unsafe class QuantMatMul
             throw new ArgumentException("MatMul buffer is smaller than the requested shape.");
 
         byte* data = file.Data(weight);
-        // Embedding and output rows are independent. Parallelize when there is enough work.
-        if (n >= 256)
+        long rowBytes = GgmlQuant.ByteLength(weight.Type, k);
+        GgmlType type = weight.Type;
+
+        fixed (float* xp = x)
+        fixed (float* yp = y)
         {
-            fixed (float* xp = x)
-            fixed (float* yp = y)
+            nint xAddr = (nint)xp;
+            nint yAddr = (nint)yp;
+            nint dataAddr = (nint)data;
+            int workers = n >= 64 ? Math.Min(RowWorkers.Count, n) : 1;
+            if (workers == 1)
             {
-                nint xAddr = (nint)xp;
-                nint yAddr = (nint)yp;
-                nint dataAddr = (nint)data;
-                Parallel.For(0, n, () => ArrayPool<float>.Shared.Rent(k), (row, _, scratch) =>
-                {
-                    float* xBase = (float*)xAddr;
-                    float* yBase = (float*)yAddr;
-                    byte* rowPtr = GgmlQuant.RowPointer(weight, (byte*)dataAddr, row);
-                    GgmlQuant.DequantizeRow(weight.Type, rowPtr, k, scratch);
-                    ReadOnlySpan<float> w = scratch.AsSpan(0, k);
-                    for (int i = 0; i < m; i++)
-                        yBase[i * n + row] = SimdOps.Dot(w, new ReadOnlySpan<float>(xBase + i * k, k));
-                    return scratch;
-                }, scratch => ArrayPool<float>.Shared.Return(scratch));
+                MulRange(type, (byte*)dataAddr, rowBytes, (float*)xAddr, (float*)yAddr, m, k, n, 0, n);
+                return;
             }
+
+            RowWorkers.Run(workers, worker =>
+            {
+                int start = (int)((long)worker * n / workers);
+                int end = (int)((long)(worker + 1) * n / workers);
+                MulRange(type, (byte*)dataAddr, rowBytes, (float*)xAddr, (float*)yAddr, m, k, n, start, end);
+            });
+        }
+    }
+
+    static void MulRange(GgmlType type, byte* data, long rowBytes, float* x, float* y, int m, int k, int n, int start, int end)
+    {
+        if (m == 1)
+        {
+            for (int row = start; row < end; row++)
+                y[row] = QuantDot.Row(type, data + row * rowBytes, x, k);
             return;
         }
 
-        float[] local = ArrayPool<float>.Shared.Rent(k);
-        try
+        float[] scratch = _scratch ??= new float[Gemm.Panel * 10240];
+        if (scratch.Length < Gemm.Panel * k)
+            _scratch = scratch = new float[Gemm.Panel * k];
+
+        fixed (float* wp = scratch)
         {
-            for (int row = 0; row < n; row++)
+            int row = start;
+            for (; row <= end - Gemm.Panel; row += Gemm.Panel)
             {
-                byte* rowPtr = GgmlQuant.RowPointer(weight, data, row);
-                GgmlQuant.DequantizeRow(weight.Type, rowPtr, k, local);
-                ReadOnlySpan<float> w = local.AsSpan(0, k);
-                for (int i = 0; i < m; i++)
-                    y[i * n + row] = SimdOps.Dot(w, x.Slice(i * k, k));
+                for (int r = 0; r < Gemm.Panel; r++)
+                    DequantRow(type, data + (row + r) * rowBytes, k, wp + r * k);
+                Gemm.PanelMul(wp, Gemm.Panel, k, x, m, y, n, row);
+            }
+
+            int tail = end - row;
+            if (tail > 0)
+            {
+                for (int r = 0; r < tail; r++)
+                    DequantRow(type, data + (row + r) * rowBytes, k, wp + r * k);
+                Gemm.PanelMul(wp, tail, k, x, m, y, n, row);
             }
         }
-        finally
+    }
+
+    static void DequantRow(GgmlType type, byte* row, int k, float* dst)
+    {
+        switch (type)
         {
-            ArrayPool<float>.Shared.Return(local);
+            case GgmlType.Q4_K:
+                for (int offset = 0; offset < k; offset += GgmlQuant.QkK)
+                    QuantDot.DequantQ4KBlock(row + (offset / GgmlQuant.QkK) * 144, dst + offset);
+                return;
+            case GgmlType.Q5_K:
+                for (int offset = 0; offset < k; offset += GgmlQuant.QkK)
+                    QuantDot.DequantQ5KBlock(row + (offset / GgmlQuant.QkK) * 176, dst + offset);
+                return;
+            case GgmlType.Q6_K:
+                for (int offset = 0; offset < k; offset += GgmlQuant.QkK)
+                    QuantDot.DequantQ6KBlock(row + (offset / GgmlQuant.QkK) * 210, dst + offset);
+                return;
+            default:
+                GgmlQuant.DequantizeRow(type, row, k, new Span<float>(dst, k));
+                return;
         }
     }
 
