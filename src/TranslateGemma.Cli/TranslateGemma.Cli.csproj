@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>TranslateGemma.Cli</RootNamespace>
+    <AssemblyName>TranslateGemma.Cli</AssemblyName>
+    <PublishAot>false</PublishAot>
+  </PropertyGroup>
+
+  <!-- Native AOT folds Avx2.IsSupported into a constant. Without IlcInstructionSet,
+       linux-x64 and win-x64 publish as SSE and the AVX2 kernels are removed.
+       Default x64 Native AOT to avx2. ARM64 must not set avx2. -->
+  <PropertyGroup Condition="'$(PublishAot)' == 'true' and $([System.String]::Copy('$(RuntimeIdentifier)').EndsWith('-x64'))">
+    <IlcInstructionSet Condition="'$(IlcInstructionSet)' == ''">avx2</IlcInstructionSet>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\TranslateGemma\TranslateGemma.csproj" />
+  </ItemGroup>
+</Project>

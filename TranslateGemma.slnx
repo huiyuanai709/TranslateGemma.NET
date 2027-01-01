@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/TranslateGemma/TranslateGemma.csproj" />
+    <Project Path="src/TranslateGemma.Cli/TranslateGemma.Cli.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/TranslateGemma.Tests/TranslateGemma.Tests.csproj" />
+  </Folder>
+</Solution>
