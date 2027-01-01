@@ -255,17 +255,44 @@ internal static unsafe partial class PackedMatMul
 
     static PackedPanel GetPanel(GgufFile file, GgufTensor weight)
     {
-        if (weight.Panel is { } existing) return existing;
+        if (weight.Panel is { } existing)
+        {
+            ReleaseUnusedSourcePages(file, weight);
+            return existing;
+        }
         lock (Gate)
         {
-            if (weight.Panel is { } raced) return raced;
+            if (weight.Panel is { } raced)
+            {
+                ReleaseUnusedSourcePages(file, weight);
+                return raced;
+            }
             long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
             PackedPanel created = UseVnni ? PackVnni(file, weight) : Pack(file, weight);
             RepackTicks += System.Diagnostics.Stopwatch.GetTimestamp() - t0;
             RepackCount++;
             weight.Panel = created;
+            ReleaseUnusedSourcePages(file, weight);
             return created;
         }
+    }
+
+    /// <summary>
+    /// Drops the original quantized pages once the panel is the only reader.
+    /// AVX-512 VNNI decode reads panels. Other tiers still decode from the GGUF rows,
+    /// and embedding lookup always reads <c>token_embd.weight</c>.
+    /// </summary>
+    internal static void ReleaseUnusedSourcePages(GgufFile file, GgufTensor weight)
+    {
+        if (!UseVnni || weight.Panel is null || !CanPack(weight)) return;
+        if (weight.Name == "token_embd.weight") return;
+        file.ReleaseSourcePages(weight);
+    }
+
+    internal static void ReleaseUnusedSourcePages(GgufFile file)
+    {
+        foreach (GgufTensor tensor in file.Tensors.Values)
+            ReleaseUnusedSourcePages(file, tensor);
     }
 
     static PackedPanel Pack(GgufFile file, GgufTensor weight)
