@@ -7,7 +7,7 @@ namespace TranslateGemma.Kernels;
 
 /// <summary>
 /// Dot product of one packed weight row with a float activation vector.
-/// Q4_K and Q6_K rows are unpacked in SIMD registers and multiplied with the activation vector.
+/// Q4_K decode uses AVX-VNNI when the runtime exposes it. Q4_K and Q6_K otherwise unpack in SIMD registers and multiply with the activation vector.
 /// Other quantized rows are expanded one GGML block at a time into a stack buffer, then reduced with SIMD.
 /// </summary>
 internal static unsafe class QuantDot
@@ -91,6 +91,79 @@ internal static unsafe class QuantDot
             sum += SimdOps.Dot(new ReadOnlySpan<float>(tmp, 32), new ReadOnlySpan<float>(x + b * 32, 32));
         }
         return sum;
+    }
+
+    public static void QuantizeQ8K(float* x, int k, sbyte* q, float* scales, int* groupSums)
+    {
+        int blocks = k / GgmlQuant.QkK;
+        for (int b = 0; b < blocks; b++)
+        {
+            float* xb = x + b * GgmlQuant.QkK;
+            sbyte* qb = q + b * GgmlQuant.QkK;
+            float amax = 0;
+            for (int i = 0; i < GgmlQuant.QkK; i++)
+            {
+                float ax = MathF.Abs(xb[i]);
+                if (ax > amax) amax = ax;
+            }
+            float scale = amax / 127f;
+            scales[b] = scale;
+            float inv = scale == 0 ? 0 : 1f / scale;
+            for (int g = 0; g < 8; g++)
+            {
+                int sum = 0;
+                for (int i = 0; i < 32; i++)
+                {
+                    int v = (int)MathF.Round(xb[g * 32 + i] * inv);
+                    if (v > 127) v = 127;
+                    if (v < -127) v = -127;
+                    qb[g * 32 + i] = (sbyte)v;
+                    sum += v;
+                }
+                groupSums[b * 8 + g] = sum;
+            }
+        }
+    }
+
+    public static float RowQ4KVnni(byte* row, sbyte* q8, float* scales, int* groupSums, int k)
+    {
+        float sum = 0;
+        int blocks = k / GgmlQuant.QkK;
+        for (int b = 0; b < blocks; b++)
+        {
+            byte* block = row + b * 144;
+            float d = Half(block);
+            float min = Half(block + 2);
+            byte* packedScales = block + 4;
+            byte* q = block + 16;
+            sbyte* qb = q8 + b * GgmlQuant.QkK;
+            float dx = scales[b];
+            int iscale = 0;
+            for (int j = 0; j < GgmlQuant.QkK; j += 64)
+            {
+                GetScaleMin(iscale, packedScales, out byte sc, out byte m);
+                GetScaleMin(iscale + 1, packedScales, out byte sc2, out byte m2);
+                Vector256<byte> packed = Avx.LoadVector256(q);
+                Vector256<byte> mask = Vector256.Create((byte)0x0F);
+                Vector256<byte> lo = Avx2.And(packed, mask);
+                Vector256<byte> hi = Avx2.And(Avx2.ShiftRightLogical(packed.AsUInt16(), 4).AsByte(), mask);
+                int dot0 = VnniDot32(lo, qb + j);
+                int dot1 = VnniDot32(hi, qb + j + 32);
+                sum += dx * d * sc * dot0;
+                sum -= dx * min * m * groupSums[b * 8 + iscale];
+                sum += dx * d * sc2 * dot1;
+                sum -= dx * min * m2 * groupSums[b * 8 + iscale + 1];
+                q += 32;
+                iscale += 2;
+            }
+        }
+        return sum;
+    }
+
+    static int VnniDot32(Vector256<byte> codes, sbyte* q8)
+    {
+        Vector256<int> acc = AvxVnni.MultiplyWideningAndAdd(Vector256<int>.Zero, codes, Vector256.Load(q8).AsSByte());
+        return Vector256.Sum(acc);
     }
 
     static float DotQ4K(byte* row, float* x, int k)

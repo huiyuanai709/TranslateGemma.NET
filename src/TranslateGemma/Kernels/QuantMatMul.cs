@@ -1,3 +1,4 @@
+using System.Runtime.Intrinsics.X86;
 using TranslateGemma.Gguf;
 
 namespace TranslateGemma.Kernels;
@@ -9,6 +10,9 @@ namespace TranslateGemma.Kernels;
 internal static unsafe class QuantMatMul
 {
     [ThreadStatic] static float[]? _scratch;
+    static sbyte[]? _q8;
+    static float[]? _q8Scales;
+    static int[]? _q8Sums;
 
     /// <summary>
     /// y[m, n] = x[m, k] * W^T, where W is stored as n rows of length k (ggml ne = [k, n]).
@@ -24,16 +28,36 @@ internal static unsafe class QuantMatMul
         long rowBytes = GgmlQuant.ByteLength(weight.Type, k);
         GgmlType type = weight.Type;
 
+        bool vnni = m == 1 && type == GgmlType.Q4_K && AvxVnni.IsSupported && Avx2.IsSupported && k % GgmlQuant.QkK == 0;
+        if (vnni)
+        {
+            int blocks = k / GgmlQuant.QkK;
+            if (_q8 is null || _q8.Length < k) _q8 = new sbyte[k];
+            if (_q8Scales is null || _q8Scales.Length < blocks) _q8Scales = new float[blocks];
+            if (_q8Sums is null || _q8Sums.Length < blocks * 8) _q8Sums = new int[blocks * 8];
+            fixed (float* xp = x)
+            fixed (sbyte* qp = _q8)
+            fixed (float* sp = _q8Scales)
+            fixed (int* bp = _q8Sums)
+                QuantDot.QuantizeQ8K(xp, k, qp, sp, bp);
+        }
+
         fixed (float* xp = x)
         fixed (float* yp = y)
+        fixed (sbyte* qp = _q8)
+        fixed (float* sp = _q8Scales)
+        fixed (int* bp = _q8Sums)
         {
             nint xAddr = (nint)xp;
             nint yAddr = (nint)yp;
             nint dataAddr = (nint)data;
+            nint qAddr = (nint)qp;
+            nint sAddr = (nint)sp;
+            nint bAddr = (nint)bp;
             int workers = n >= 64 ? Math.Min(RowWorkers.Count, n) : 1;
             if (workers == 1)
             {
-                MulRange(type, (byte*)dataAddr, rowBytes, (float*)xAddr, (float*)yAddr, m, k, n, 0, n);
+                MulRange(type, (byte*)dataAddr, rowBytes, (float*)xAddr, (float*)yAddr, m, k, n, 0, n, vnni, (sbyte*)qAddr, (float*)sAddr, (int*)bAddr);
                 return;
             }
 
@@ -41,17 +65,27 @@ internal static unsafe class QuantMatMul
             {
                 int start = (int)((long)worker * n / workers);
                 int end = (int)((long)(worker + 1) * n / workers);
-                MulRange(type, (byte*)dataAddr, rowBytes, (float*)xAddr, (float*)yAddr, m, k, n, start, end);
+                MulRange(type, (byte*)dataAddr, rowBytes, (float*)xAddr, (float*)yAddr, m, k, n, start, end, vnni, (sbyte*)qAddr, (float*)sAddr, (int*)bAddr);
             });
         }
     }
 
-    static void MulRange(GgmlType type, byte* data, long rowBytes, float* x, float* y, int m, int k, int n, int start, int end)
+    static void MulRange(GgmlType type, byte* data, long rowBytes, float* x, float* y, int m, int k, int n, int start, int end, bool vnni, sbyte* q8, float* scales, int* groupSums)
     {
         if (m == 1)
         {
             for (int row = start; row < end; row++)
-                y[row] = QuantDot.Row(type, data + row * rowBytes, x, k);
+            {
+                if (Sse.IsSupported && row + 1 < end)
+                {
+                    byte* next = data + (row + 1) * rowBytes;
+                    for (long off = 0; off < rowBytes; off += 64)
+                        Sse.Prefetch0(next + off);
+                }
+                y[row] = vnni
+                    ? QuantDot.RowQ4KVnni(data + row * rowBytes, q8, scales, groupSums, k)
+                    : QuantDot.Row(type, data + row * rowBytes, x, k);
+            }
             return;
         }
 

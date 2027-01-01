@@ -25,7 +25,7 @@ public class KernelTests
     {
         const int rows = 8;
         const int k = 64;
-        const int m = 9;
+        const int m = 17;
         const int n = 11;
         float[] weights = new float[rows * k];
         float[] x = new float[m * k];
@@ -97,6 +97,59 @@ public class KernelTests
         Assert.Equal(0.5f, dst[0], 5);
         Assert.Equal(-1.0f, dst[1], 5);
         Assert.Equal(0f, dst[2], 5);
+    }
+
+    [Fact]
+    public void GeluTanhMul_Stays_Close_To_MathF()
+    {
+        float[] gate = new float[37];
+        float[] up = new float[37];
+        for (int i = 0; i < gate.Length; i++)
+        {
+            gate[i] = (i - 18) * 0.35f;
+            up[i] = 0.5f + i * 0.01f;
+        }
+        float[] expected = (float[])gate.Clone();
+        const float c = 0.7978845608028654f;
+        for (int i = 0; i < expected.Length; i++)
+        {
+            float x = expected[i];
+            expected[i] = 0.5f * x * (1f + MathF.Tanh(c * (x + 0.044715f * x * x * x))) * up[i];
+        }
+        SimdOps.GeluTanhMul(gate, up);
+        for (int i = 0; i < gate.Length; i++)
+            Assert.Equal(expected[i], gate[i], 2);
+    }
+
+    [Fact]
+    public void Q4K_Vnni_Dot_Stays_Close_To_Float_Dot()
+    {
+        if (!System.Runtime.Intrinsics.X86.AvxVnni.IsSupported) return;
+        var rng = new Random(13);
+        byte[] block = new byte[144];
+        rng.NextBytes(block);
+        BitConverter.TryWriteBytes(block.AsSpan(0, 2), (Half)0.05f);
+        BitConverter.TryWriteBytes(block.AsSpan(2, 2), (Half)0.02f);
+        float[] x = new float[256];
+        for (int i = 0; i < x.Length; i++) x[i] = (float)(rng.NextDouble() * 2 - 1);
+        sbyte[] q = new sbyte[256];
+        float[] scales = new float[1];
+        int[] sums = new int[8];
+        float expected, actual;
+        unsafe
+        {
+            fixed (byte* p = block)
+            fixed (float* xp = x)
+            fixed (sbyte* qp = q)
+            fixed (float* sp = scales)
+            fixed (int* bp = sums)
+            {
+                expected = QuantDot.Row(GgmlType.Q4_K, p, xp, 256);
+                QuantDot.QuantizeQ8K(xp, 256, qp, sp, bp);
+                actual = QuantDot.RowQ4KVnni(p, qp, sp, bp, 256);
+            }
+        }
+        Assert.InRange(MathF.Abs(expected - actual), 0f, 0.15f * MathF.Max(1f, MathF.Abs(expected)));
     }
 
     [Fact]

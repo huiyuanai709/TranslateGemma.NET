@@ -220,12 +220,82 @@ internal static class SimdOps
     public static void GeluTanhMul(Span<float> gate, ReadOnlySpan<float> up)
     {
         const float c = 0.7978845608028654f; // sqrt(2/pi)
-        for (int i = 0; i < gate.Length; i++)
+        int n = gate.Length;
+        int i = 0;
+        if (Avx512F.IsSupported && n >= 16)
+        {
+            ref float gr = ref MemoryMarshal.GetReference(gate);
+            ref float ur = ref MemoryMarshal.GetReference(up);
+            Vector512<float> half = Vector512.Create(0.5f);
+            Vector512<float> one = Vector512.Create(1f);
+            Vector512<float> coeff = Vector512.Create(c);
+            Vector512<float> cubic = Vector512.Create(0.044715f);
+            for (; i <= n - 16; i += 16)
+            {
+                Vector512<float> x = Vector512.LoadUnsafe(ref Unsafe.Add(ref gr, i));
+                Vector512<float> x2 = Avx512F.Multiply(x, x);
+                Vector512<float> inner = Avx512F.Multiply(coeff, Avx512F.FusedMultiplyAdd(Avx512F.Multiply(cubic, x2), x, x));
+                Vector512<float> g = Avx512F.Multiply(half, Avx512F.Multiply(x, Avx512F.Add(one, Tanh512(inner))));
+                Avx512F.Multiply(g, Vector512.LoadUnsafe(ref Unsafe.Add(ref ur, i))).StoreUnsafe(ref Unsafe.Add(ref gr, i));
+            }
+        }
+        else if (Avx2.IsSupported && Fma.IsSupported && n >= 8)
+        {
+            ref float gr = ref MemoryMarshal.GetReference(gate);
+            ref float ur = ref MemoryMarshal.GetReference(up);
+            Vector256<float> half = Vector256.Create(0.5f);
+            Vector256<float> one = Vector256.Create(1f);
+            Vector256<float> coeff = Vector256.Create(c);
+            Vector256<float> cubic = Vector256.Create(0.044715f);
+            for (; i <= n - 8; i += 8)
+            {
+                Vector256<float> x = Vector256.LoadUnsafe(ref Unsafe.Add(ref gr, i));
+                Vector256<float> x2 = Avx.Multiply(x, x);
+                Vector256<float> inner = Avx.Multiply(coeff, Fma.MultiplyAdd(Avx.Multiply(cubic, x2), x, x));
+                Vector256<float> g = Avx.Multiply(half, Avx.Multiply(x, Avx.Add(one, Tanh256(inner))));
+                Avx.Multiply(g, Vector256.LoadUnsafe(ref Unsafe.Add(ref ur, i))).StoreUnsafe(ref Unsafe.Add(ref gr, i));
+            }
+        }
+        for (; i < n; i++)
         {
             float x = gate[i];
-            float g = 0.5f * x * (1f + MathF.Tanh(c * (x + 0.044715f * x * x * x)));
+            float g = 0.5f * x * (1f + TanhApprox(c * (x + 0.044715f * x * x * x)));
             gate[i] = g * up[i];
         }
+    }
+
+    static float TanhApprox(float x)
+    {
+        float sign = x < 0 ? -1f : 1f;
+        float ax = MathF.Abs(x);
+        if (ax > 5f) return sign;
+        float x2 = ax * ax;
+        float num = ax * (135135f + x2 * (17325f + x2 * (378f + x2)));
+        float den = 135135f + x2 * (62370f + x2 * (3150f + x2 * 28f));
+        return sign * num / den;
+    }
+
+    static Vector512<float> Tanh512(Vector512<float> x)
+    {
+        Vector512<float> sign = Vector512.ConditionalSelect(Vector512.LessThan(x, Vector512<float>.Zero), Vector512.Create(-1f), Vector512.Create(1f));
+        Vector512<float> ax = Avx512F.Min(Vector512.Abs(x), Vector512.Create(5f));
+        Vector512<float> x2 = Avx512F.Multiply(ax, ax);
+        Vector512<float> num = Avx512F.Multiply(ax, Avx512F.Add(Vector512.Create(135135f), Avx512F.Multiply(x2, Avx512F.Add(Vector512.Create(17325f), Avx512F.Multiply(x2, Avx512F.Add(Vector512.Create(378f), x2))))));
+        Vector512<float> den = Avx512F.Add(Vector512.Create(135135f), Avx512F.Multiply(x2, Avx512F.Add(Vector512.Create(62370f), Avx512F.Multiply(x2, Avx512F.Add(Vector512.Create(3150f), Avx512F.Multiply(x2, Vector512.Create(28f)))))));
+        Vector512<float> t = Avx512F.Multiply(sign, Avx512F.Divide(num, den));
+        return Vector512.ConditionalSelect(Vector512.GreaterThan(Vector512.Abs(x), Vector512.Create(5f)), sign, t);
+    }
+
+    static Vector256<float> Tanh256(Vector256<float> x)
+    {
+        Vector256<float> sign = Avx.Or(Avx.And(x, Vector256.Create(-0.0f)), Vector256.Create(1f));
+        Vector256<float> ax = Avx.Min(Avx.AndNot(Vector256.Create(-0.0f), x), Vector256.Create(5f));
+        Vector256<float> x2 = Avx.Multiply(ax, ax);
+        Vector256<float> num = Avx.Multiply(ax, Avx.Add(Vector256.Create(135135f), Avx.Multiply(x2, Avx.Add(Vector256.Create(17325f), Avx.Multiply(x2, Avx.Add(Vector256.Create(378f), x2))))));
+        Vector256<float> den = Avx.Add(Vector256.Create(135135f), Avx.Multiply(x2, Avx.Add(Vector256.Create(62370f), Avx.Multiply(x2, Avx.Add(Vector256.Create(3150f), Avx.Multiply(x2, Vector256.Create(28f)))))));
+        Vector256<float> t = Avx.Multiply(sign, Avx.Divide(num, den));
+        Vector256<float> saturated = Avx.CompareGreaterThan(Avx.AndNot(Vector256.Create(-0.0f), x), Vector256.Create(5f));
+        return Avx.BlendVariable(t, sign, saturated);
     }
 
     public static void Softmax(Span<float> x)
