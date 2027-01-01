@@ -21,6 +21,22 @@ public class KernelTests
     }
 
     [Fact]
+    public void AddScaled_Matches_Scalar()
+    {
+        float[] y = new float[19];
+        float[] x = new float[19];
+        for (int i = 0; i < y.Length; i++)
+        {
+            y[i] = i;
+            x[i] = 0.5f * i - 1f;
+        }
+        float[] expected = (float[])y.Clone();
+        for (int i = 0; i < y.Length; i++) expected[i] += 1.25f * x[i];
+        SimdOps.AddScaled(y, x, 1.25f);
+        for (int i = 0; i < y.Length; i++) Assert.Equal(expected[i], y[i], 5);
+    }
+
+    [Fact]
     public void RmsNorm_Uses_Stored_Weight()
     {
         float[] x = [3f, 4f];
@@ -49,6 +65,45 @@ public class KernelTests
         Assert.Equal(0.5f, dst[0], 5);
         Assert.Equal(-1.0f, dst[1], 5);
         Assert.Equal(0f, dst[2], 5);
+    }
+
+    [Fact]
+    public void QuantDot_Matches_Dequantized_Dot_For_Supported_Blocks()
+    {
+        CheckQuantDot(GgmlType.Q8_0, 32, 34, seed: 3);
+        CheckQuantDot(GgmlType.Q4_K, 256, 144, seed: 5);
+        CheckQuantDot(GgmlType.Q5_K, 256, 176, seed: 7);
+        CheckQuantDot(GgmlType.Q6_K, 256, 210, seed: 9);
+    }
+
+    static void CheckQuantDot(GgmlType type, int k, int blockBytes, int seed)
+    {
+        var rng = new Random(seed);
+        byte[] block = new byte[blockBytes];
+        rng.NextBytes(block);
+        // Keep the fp16 scales finite and moderate.
+        BitConverter.TryWriteBytes(block.AsSpan(0, 2), (Half)0.05f);
+        if (type is GgmlType.Q4_K or GgmlType.Q5_K)
+            BitConverter.TryWriteBytes(block.AsSpan(2, 2), (Half)0.02f);
+        if (type == GgmlType.Q6_K)
+            BitConverter.TryWriteBytes(block.AsSpan(208, 2), (Half)0.05f);
+
+        float[] x = new float[k];
+        for (int i = 0; i < k; i++) x[i] = (float)(rng.NextDouble() * 2 - 1);
+        float[] w = new float[k];
+        float expected;
+        float actual;
+        unsafe
+        {
+            fixed (byte* p = block)
+            fixed (float* xp = x)
+            {
+                GgmlQuant.DequantizeRow(type, p, k, w);
+                expected = SimdOps.Dot(w, x);
+                actual = QuantDot.Row(type, p, xp, k);
+            }
+        }
+        Assert.Equal(expected, actual, 3);
     }
 
     [Fact]

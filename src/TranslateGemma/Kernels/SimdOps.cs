@@ -1,6 +1,7 @@
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.Arm;
 using System.Runtime.Intrinsics.X86;
 
 namespace TranslateGemma.Kernels;
@@ -43,8 +44,64 @@ internal static class SimdOps
             }
             sum = Vector256.Sum(acc);
         }
+        else if (Vector128.IsHardwareAccelerated && n >= 4)
+        {
+            Vector128<float> acc = Vector128<float>.Zero;
+            ref float ar = ref MemoryMarshal.GetReference(a);
+            ref float br = ref MemoryMarshal.GetReference(b);
+            for (; i <= n - 4; i += 4)
+            {
+                Vector128<float> prod = Vector128.LoadUnsafe(ref Unsafe.Add(ref ar, i)) * Vector128.LoadUnsafe(ref Unsafe.Add(ref br, i));
+                acc = AdvSimd.IsSupported ? AdvSimd.Add(acc, prod) : acc + prod;
+            }
+            sum = Vector128.Sum(acc);
+        }
         for (; i < n; i++) sum += a[i] * b[i];
         return sum;
+    }
+
+    /// <summary>y[i] += scale * x[i]</summary>
+    public static void AddScaled(Span<float> y, ReadOnlySpan<float> x, float scale)
+    {
+        int n = y.Length;
+        int i = 0;
+        if (Avx512F.IsSupported && n >= 16)
+        {
+            Vector512<float> s = Vector512.Create(scale);
+            ref float yr = ref MemoryMarshal.GetReference(y);
+            ref float xr = ref MemoryMarshal.GetReference(x);
+            for (; i <= n - 16; i += 16)
+            {
+                ref float yd = ref Unsafe.Add(ref yr, i);
+                Avx512F.FusedMultiplyAdd(Vector512.LoadUnsafe(ref Unsafe.Add(ref xr, i)), s, Vector512.LoadUnsafe(ref yd)).StoreUnsafe(ref yd);
+            }
+        }
+        else if (Avx2.IsSupported && n >= 8)
+        {
+            Vector256<float> s = Vector256.Create(scale);
+            ref float yr = ref MemoryMarshal.GetReference(y);
+            ref float xr = ref MemoryMarshal.GetReference(x);
+            for (; i <= n - 8; i += 8)
+            {
+                ref float yd = ref Unsafe.Add(ref yr, i);
+                Vector256<float> xv = Vector256.LoadUnsafe(ref Unsafe.Add(ref xr, i));
+                Vector256<float> prev = Vector256.LoadUnsafe(ref yd);
+                (Fma.IsSupported ? Fma.MultiplyAdd(xv, s, prev) : Avx.Add(prev, Avx.Multiply(xv, s))).StoreUnsafe(ref yd);
+            }
+        }
+        else if (Vector128.IsHardwareAccelerated && n >= 4)
+        {
+            Vector128<float> s = Vector128.Create(scale);
+            ref float yr = ref MemoryMarshal.GetReference(y);
+            ref float xr = ref MemoryMarshal.GetReference(x);
+            for (; i <= n - 4; i += 4)
+            {
+                ref float yd = ref Unsafe.Add(ref yr, i);
+                Vector128<float> next = Vector128.LoadUnsafe(ref yd) + Vector128.LoadUnsafe(ref Unsafe.Add(ref xr, i)) * s;
+                next.StoreUnsafe(ref yd);
+            }
+        }
+        for (; i < n; i++) y[i] += scale * x[i];
     }
 
     public static void Add(Span<float> y, ReadOnlySpan<float> x)
@@ -131,7 +188,32 @@ internal static class SimdOps
         }
         for (; i < n; i++) sum += x[i] * x[i];
         float inv = 1f / MathF.Sqrt(sum / n + eps);
-        for (int j = 0; j < n; j++) y[j] = x[j] * inv * weight[j];
+        int j = 0;
+        if (Avx512F.IsSupported && n >= 16)
+        {
+            Vector512<float> scale = Vector512.Create(inv);
+            ref float xr = ref MemoryMarshal.GetReference(x);
+            ref float wr = ref MemoryMarshal.GetReference(weight);
+            ref float yr = ref MemoryMarshal.GetReference(y);
+            for (; j <= n - 16; j += 16)
+            {
+                Vector512<float> v = Avx512F.Multiply(Vector512.LoadUnsafe(ref Unsafe.Add(ref xr, j)), scale);
+                Avx512F.Multiply(v, Vector512.LoadUnsafe(ref Unsafe.Add(ref wr, j))).StoreUnsafe(ref Unsafe.Add(ref yr, j));
+            }
+        }
+        else if (Avx2.IsSupported && n >= 8)
+        {
+            Vector256<float> scale = Vector256.Create(inv);
+            ref float xr = ref MemoryMarshal.GetReference(x);
+            ref float wr = ref MemoryMarshal.GetReference(weight);
+            ref float yr = ref MemoryMarshal.GetReference(y);
+            for (; j <= n - 8; j += 8)
+            {
+                Vector256<float> v = Avx.Multiply(Vector256.LoadUnsafe(ref Unsafe.Add(ref xr, j)), scale);
+                Avx.Multiply(v, Vector256.LoadUnsafe(ref Unsafe.Add(ref wr, j))).StoreUnsafe(ref Unsafe.Add(ref yr, j));
+            }
+        }
+        for (; j < n; j++) y[j] = x[j] * inv * weight[j];
     }
 
     /// <summary>GELU with the tanh approximation used by Gemma (gelu_pytorch_tanh).</summary>
