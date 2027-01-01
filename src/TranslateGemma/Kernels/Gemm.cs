@@ -6,7 +6,7 @@ namespace TranslateGemma.Kernels;
 
 /// <summary>
 /// Small GEMM and GEMV microkernels over already-dequantized float rows.
-/// Eight weight rows share each activation load. AVX-512 reuses each weight across four tokens.
+/// Eight weight rows share each activation load. AVX-512 reuses each weight across four tokens and unrolls two K steps.
 /// </summary>
 internal static unsafe class Gemm
 {
@@ -73,25 +73,21 @@ internal static unsafe class Gemm
         Vector512<float> a20 = Vector512<float>.Zero, a21 = Vector512<float>.Zero, a22 = Vector512<float>.Zero, a23 = Vector512<float>.Zero;
         Vector512<float> a30 = Vector512<float>.Zero, a31 = Vector512<float>.Zero, a32 = Vector512<float>.Zero, a33 = Vector512<float>.Zero;
         int p = 0;
+        int unroll = k & ~31;
+        for (; p < unroll; p += 32)
+        {
+            Accumulate4(w0, w1, w2, w3, x0, x1, x2, x3, p,
+                ref a00, ref a01, ref a02, ref a03, ref a10, ref a11, ref a12, ref a13,
+                ref a20, ref a21, ref a22, ref a23, ref a30, ref a31, ref a32, ref a33);
+            Accumulate4(w0, w1, w2, w3, x0, x1, x2, x3, p + 16,
+                ref a00, ref a01, ref a02, ref a03, ref a10, ref a11, ref a12, ref a13,
+                ref a20, ref a21, ref a22, ref a23, ref a30, ref a31, ref a32, ref a33);
+        }
         for (; p < limit; p += 16)
         {
-            Vector512<float> x0v = Vector512.Load(x0 + p);
-            Vector512<float> x1v = Vector512.Load(x1 + p);
-            Vector512<float> x2v = Vector512.Load(x2 + p);
-            Vector512<float> x3v = Vector512.Load(x3 + p);
-            Vector512<float> wv;
-            wv = Vector512.Load(w0 + p);
-            a00 = Avx512F.FusedMultiplyAdd(wv, x0v, a00); a01 = Avx512F.FusedMultiplyAdd(wv, x1v, a01);
-            a02 = Avx512F.FusedMultiplyAdd(wv, x2v, a02); a03 = Avx512F.FusedMultiplyAdd(wv, x3v, a03);
-            wv = Vector512.Load(w1 + p);
-            a10 = Avx512F.FusedMultiplyAdd(wv, x0v, a10); a11 = Avx512F.FusedMultiplyAdd(wv, x1v, a11);
-            a12 = Avx512F.FusedMultiplyAdd(wv, x2v, a12); a13 = Avx512F.FusedMultiplyAdd(wv, x3v, a13);
-            wv = Vector512.Load(w2 + p);
-            a20 = Avx512F.FusedMultiplyAdd(wv, x0v, a20); a21 = Avx512F.FusedMultiplyAdd(wv, x1v, a21);
-            a22 = Avx512F.FusedMultiplyAdd(wv, x2v, a22); a23 = Avx512F.FusedMultiplyAdd(wv, x3v, a23);
-            wv = Vector512.Load(w3 + p);
-            a30 = Avx512F.FusedMultiplyAdd(wv, x0v, a30); a31 = Avx512F.FusedMultiplyAdd(wv, x1v, a31);
-            a32 = Avx512F.FusedMultiplyAdd(wv, x2v, a32); a33 = Avx512F.FusedMultiplyAdd(wv, x3v, a33);
+            Accumulate4(w0, w1, w2, w3, x0, x1, x2, x3, p,
+                ref a00, ref a01, ref a02, ref a03, ref a10, ref a11, ref a12, ref a13,
+                ref a20, ref a21, ref a22, ref a23, ref a30, ref a31, ref a32, ref a33);
         }
 
         y[0] = Vector512.Sum(a00); y[n] = Vector512.Sum(a01); y[2 * n] = Vector512.Sum(a02); y[3 * n] = Vector512.Sum(a03);
@@ -106,6 +102,32 @@ internal static unsafe class Gemm
             y[2] += w2[p] * xa; y[n + 2] += w2[p] * xb; y[2 * n + 2] += w2[p] * xc; y[3 * n + 2] += w2[p] * xd;
             y[3] += w3[p] * xa; y[n + 3] += w3[p] * xb; y[2 * n + 3] += w3[p] * xc; y[3 * n + 3] += w3[p] * xd;
         }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    static void Accumulate4(
+        float* w0, float* w1, float* w2, float* w3, float* x0, float* x1, float* x2, float* x3, int p,
+        ref Vector512<float> a00, ref Vector512<float> a01, ref Vector512<float> a02, ref Vector512<float> a03,
+        ref Vector512<float> a10, ref Vector512<float> a11, ref Vector512<float> a12, ref Vector512<float> a13,
+        ref Vector512<float> a20, ref Vector512<float> a21, ref Vector512<float> a22, ref Vector512<float> a23,
+        ref Vector512<float> a30, ref Vector512<float> a31, ref Vector512<float> a32, ref Vector512<float> a33)
+    {
+        Vector512<float> x0v = Vector512.Load(x0 + p);
+        Vector512<float> x1v = Vector512.Load(x1 + p);
+        Vector512<float> x2v = Vector512.Load(x2 + p);
+        Vector512<float> x3v = Vector512.Load(x3 + p);
+        Vector512<float> wv = Vector512.Load(w0 + p);
+        a00 = Avx512F.FusedMultiplyAdd(wv, x0v, a00); a01 = Avx512F.FusedMultiplyAdd(wv, x1v, a01);
+        a02 = Avx512F.FusedMultiplyAdd(wv, x2v, a02); a03 = Avx512F.FusedMultiplyAdd(wv, x3v, a03);
+        wv = Vector512.Load(w1 + p);
+        a10 = Avx512F.FusedMultiplyAdd(wv, x0v, a10); a11 = Avx512F.FusedMultiplyAdd(wv, x1v, a11);
+        a12 = Avx512F.FusedMultiplyAdd(wv, x2v, a12); a13 = Avx512F.FusedMultiplyAdd(wv, x3v, a13);
+        wv = Vector512.Load(w2 + p);
+        a20 = Avx512F.FusedMultiplyAdd(wv, x0v, a20); a21 = Avx512F.FusedMultiplyAdd(wv, x1v, a21);
+        a22 = Avx512F.FusedMultiplyAdd(wv, x2v, a22); a23 = Avx512F.FusedMultiplyAdd(wv, x3v, a23);
+        wv = Vector512.Load(w3 + p);
+        a30 = Avx512F.FusedMultiplyAdd(wv, x0v, a30); a31 = Avx512F.FusedMultiplyAdd(wv, x1v, a31);
+        a32 = Avx512F.FusedMultiplyAdd(wv, x2v, a32); a33 = Avx512F.FusedMultiplyAdd(wv, x3v, a33);
     }
 
     static void Tile2Avx512(
