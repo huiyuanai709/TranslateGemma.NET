@@ -393,7 +393,7 @@ public static unsafe class Q6K
 
             sumi = Avx2.Subtract(sumi, q8sclsub);
             Vector256<float> dv = Vector256.Create(d);
-            acc = Simd.UseFma
+            acc = Fma.IsSupported
                 ? Fma.MultiplyAdd(dv, Avx.ConvertToVector256Single(sumi), acc)
                 : Avx.Add(acc, Avx.Multiply(dv, Avx.ConvertToVector256Single(sumi)));
         }
@@ -465,7 +465,7 @@ public static unsafe class Q6K
             Vector256<int> q8sclsub = Avx2.ShiftLeftLogical(Avx2.MultiplyAddAdjacent(q8sums, scales16), 5);
             sumi = Avx512F.Subtract(sumi, Vector512.Create(q8sclsub, Vector256<int>.Zero));
 
-            acc = Simd.UseFma
+            acc = Fma.IsSupported
                 ? Avx512F.FusedMultiplyAdd(Avx512F.ConvertToVector512Single(sumi), Vector512.Create(d), acc)
                 : Avx512F.Add(acc, Avx512F.Multiply(Avx512F.ConvertToVector512Single(sumi), Vector512.Create(d)));
         }
@@ -649,7 +649,7 @@ public static unsafe class Q6K
     {
         Vector512<float> dv = Vector512.Create(d);
         Vector512<float> v = Avx512F.ConvertToVector512Single(sumi);
-        return Simd.UseFma ? Avx512F.FusedMultiplyAdd(dv, v, acc) : Avx512F.Add(acc, Avx512F.Multiply(dv, v));
+        return Fma.IsSupported ? Avx512F.FusedMultiplyAdd(dv, v, acc) : Avx512F.Add(acc, Avx512F.Multiply(dv, v));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -698,7 +698,7 @@ public static unsafe class Q6K
     {
         Vector256<float> dv = Vector256.Create(d);
         Vector256<float> v = Avx.ConvertToVector256Single(sumi);
-        return Simd.UseFma ? Fma.MultiplyAdd(dv, v, acc) : Avx.Add(acc, Avx.Multiply(dv, v));
+        return Fma.IsSupported ? Fma.MultiplyAdd(dv, v, acc) : Avx.Add(acc, Avx.Multiply(dv, v));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

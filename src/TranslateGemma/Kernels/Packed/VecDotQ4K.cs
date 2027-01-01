@@ -266,7 +266,7 @@ public static unsafe class VecDotQ4K
             sumi = Avx2.Add(sumi, Dot64Avx2(q4 + 64, q8 + 128, scales, m4, 2));
             sumi = Avx2.Add(sumi, Dot64Avx2(q4 + 96, q8 + 192, scales, m4, 3));
 
-            acc = Simd.UseFma
+            acc = Fma.IsSupported
                 ? Fma.MultiplyAdd(Avx.ConvertToVector256Single(sumi), Vector256.Create(d), acc)
                 : Avx.Add(acc, Avx.Multiply(Avx.ConvertToVector256Single(sumi), Vector256.Create(d)));
         }
@@ -316,7 +316,7 @@ public static unsafe class VecDotQ4K
             sumi = Avx512F.Add(sumi, Dot128Avx512(q4, q8, scv, m4, 0));
             sumi = Avx512F.Add(sumi, Dot128Avx512(q4 + 64, q8 + 128, scv, m4, 1));
 
-            acc = Simd.UseFma
+            acc = Fma.IsSupported
                 ? Avx512F.FusedMultiplyAdd(Avx512F.ConvertToVector512Single(sumi), Vector512.Create(d), acc)
                 : Avx512F.Add(acc, Avx512F.Multiply(Avx512F.ConvertToVector512Single(sumi), Vector512.Create(d)));
         }
