@@ -92,5 +92,18 @@ internal static class RowWorkers
         });
     }
 
+    /// <summary>Runs <paramref name="body"/> over one contiguous [start, end) range per worker.</summary>
+    public static void RunRanges(int items, int minimum, Action<int, int> body)
+    {
+        int workers = items >= minimum ? Math.Min(WorkerCount, items) : 1;
+        if (workers <= 1)
+        {
+            body(0, items);
+            return;
+        }
+
+        Run(workers, worker => body((int)((long)worker * items / workers), (int)((long)(worker + 1) * items / workers)));
+    }
+
     static readonly object Gate = new();
 }

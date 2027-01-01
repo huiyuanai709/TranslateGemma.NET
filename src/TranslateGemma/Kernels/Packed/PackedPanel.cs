@@ -8,6 +8,8 @@ internal sealed unsafe class PackedPanel : IDisposable
     public BlockQ4Kx8* Q4 { get; init; }
     public BlockQ4Kx8Meta* Meta { get; init; }
     public BlockQ6Kx8* Q6 { get; init; }
+    public BlockQ4Kx8Vnni* Q4Vnni { get; init; }
+    public BlockQ6Kx8Vnni* Q6Vnni { get; init; }
 
     bool _disposed;
 
@@ -22,5 +24,7 @@ internal sealed unsafe class PackedPanel : IDisposable
         NativeMemory.AlignedFree(Q4);
         NativeMemory.AlignedFree(Meta);
         NativeMemory.AlignedFree(Q6);
+        NativeMemory.AlignedFree(Q4Vnni);
+        NativeMemory.AlignedFree(Q6Vnni);
     }
 }

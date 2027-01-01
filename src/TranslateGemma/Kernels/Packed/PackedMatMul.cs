@@ -8,7 +8,7 @@ namespace TranslateGemma.Kernels.Packed;
 /// Prefill against Q4_K and Q6_K weights repacked into 8-column panels.
 /// Activations are quantized to Q8_K and multiplied with the integer panel kernels.
 /// </summary>
-internal static unsafe class PackedMatMul
+internal static unsafe partial class PackedMatMul
 {
     static readonly object Gate = new();
 
@@ -17,6 +17,7 @@ internal static unsafe class PackedMatMul
 
     public static bool TryMul(GgufFile file, GgufTensor weight, float* x, int m, float* y, int xFloats = 0, int yFloats = 0)
     {
+        if (UseVnni && MulVnni(file, x, m, weight, y)) return true;
         if (m == 1) return TryGemv(file, weight, x, y);
         if (m < 2 || !Simd.UsePanels) return false;
         if (weight.Type is not (GgmlType.Q4_K or GgmlType.Q6_K)) return false;
@@ -43,6 +44,7 @@ internal static unsafe class PackedMatMul
         GgufTensor w0, float* y0, GgufTensor w1, float* y1, GgufTensor? w2, float* y2, int count,
         int xFloats = 0, int y0Floats = 0, int y1Floats = 0, int y2Floats = 0)
     {
+        if (UseVnni && MulVnni(file, x, m, w0, y0, w1, y1, count == 3 ? w2 : null, y2)) return true;
         if (m == 1) return TryGemvShared(file, x, w0, y0, w1, y1, w2, y2, count);
         if (m < 2 || !Simd.UsePanels) return false;
         if (!CanPrefill(w0) || !CanPrefill(w1) || (count == 3 && (w2 is null || !CanPrefill(w2)))) return false;
@@ -294,7 +296,7 @@ internal static unsafe class PackedMatMul
         {
             if (weight.Panel is { } raced) return raced;
             long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
-            PackedPanel created = Pack(file, weight);
+            PackedPanel created = UseVnni ? PackVnni(file, weight) : Pack(file, weight);
             RepackTicks += System.Diagnostics.Stopwatch.GetTimestamp() - t0;
             RepackCount++;
             weight.Panel = created;

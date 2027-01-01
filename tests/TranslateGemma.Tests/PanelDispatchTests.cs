@@ -78,8 +78,8 @@ public sealed unsafe class PanelDispatchTests : IDisposable
     public void A_Row_Does_Not_Depend_On_The_Batch_It_Runs_In()
     {
         if (!Simd.UsePanels) return;
-        // Single rows take the row-dot kernels, which add in a different order.
-        const int smallest = 2;
+        // Single rows use a different float order except on the VNNI path, where they share the panel.
+        int smallest = GemmVnni.IsSupported ? 1 : 2;
         foreach (string name in (string[])["q4", "q6"])
         {
             GgufTensor weight = _file.Require(name);
