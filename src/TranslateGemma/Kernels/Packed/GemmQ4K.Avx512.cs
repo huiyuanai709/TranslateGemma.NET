@@ -27,13 +27,17 @@ public static unsafe partial class GemmQ4K
         for (int g0 = 0; g0 < groups; g0 += tileGroups)
         {
             int g1 = Math.Min(groups, g0 + tileGroups);
-            GemmAvx512Tile(n, dst + g0 * 8, ldc, weights + g0 * nb, activations, rows, (g1 - g0) * 8, meta + g0 * nb);
+            if (RuntimeFeature.IsDynamicCodeSupported)
+                GemmAvx512Tile<JitKernelFma>(n, dst + g0 * 8, ldc, weights + g0 * nb, activations, rows, (g1 - g0) * 8, meta + g0 * nb);
+            else
+                GemmAvx512Tile<AotKernelFma>(n, dst + g0 * 8, ldc, weights + g0 * nb, activations, rows, (g1 - g0) * 8, meta + g0 * nb);
         }
     }
 
     [SkipLocalsInit]
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private static void GemmAvx512Tile(int n, float* dst, int ldc, BlockQ4Kx8* weights, BlockQ8Kx4* activations, int rows, int cols, BlockQ4Kx8Meta* metaBase)
+    private static void GemmAvx512Tile<TFma>(int n, float* dst, int ldc, BlockQ4Kx8* weights, BlockQ8Kx4* activations, int rows, int cols, BlockQ4Kx8Meta* metaBase)
+        where TFma : struct, IKernelFma
     {
         int nb = n / Qk.SuperBlock;
         Vector512<byte> m4b = Vector512.Create((byte)0x0F);
@@ -116,10 +120,10 @@ public static unsafe partial class GemmQ4K
                         sc += 48;
                     }
 
-                    acc0 = Fmadd(acc0, Avx.ConvertToVector256Single(FoldDoubled(j0, evenIdx, oddIdx)), cs0);
-                    acc1 = Fmadd(acc1, Avx.ConvertToVector256Single(FoldDoubled(j1, evenIdx, oddIdx)), cs1);
-                    acc2 = Fmadd(acc2, Avx.ConvertToVector256Single(FoldDoubled(j2, evenIdx, oddIdx)), cs2);
-                    acc3 = Fmadd(acc3, Avx.ConvertToVector256Single(FoldDoubled(j3, evenIdx, oddIdx)), cs3);
+                    acc0 = Fmadd<TFma>(acc0, Avx.ConvertToVector256Single(FoldDoubled(j0, evenIdx, oddIdx)), cs0);
+                    acc1 = Fmadd<TFma>(acc1, Avx.ConvertToVector256Single(FoldDoubled(j1, evenIdx, oddIdx)), cs1);
+                    acc2 = Fmadd<TFma>(acc2, Avx.ConvertToVector256Single(FoldDoubled(j2, evenIdx, oddIdx)), cs2);
+                    acc3 = Fmadd<TFma>(acc3, Avx.ConvertToVector256Single(FoldDoubled(j3, evenIdx, oddIdx)), cs3);
 
                     // dmin compensation once per super-block: Σ_pairs bsums(row, pair) · mins(col), natural column order.
                     Vector256<int> m0 = Vector256<int>.Zero;
@@ -143,10 +147,10 @@ public static unsafe partial class GemmQ4K
                     }
 
                     Vector256<float> colDmin = Avx.LoadVector256(meta[b].Dmin);
-                    min0 = Fmadd(min0, Avx.ConvertToVector256Single(m0), Avx.Multiply(colDmin, Avx2.BroadcastScalarToVector256(ad + 0)));
-                    min1 = Fmadd(min1, Avx.ConvertToVector256Single(m1), Avx.Multiply(colDmin, Avx2.BroadcastScalarToVector256(ad + 1)));
-                    min2 = Fmadd(min2, Avx.ConvertToVector256Single(m2), Avx.Multiply(colDmin, Avx2.BroadcastScalarToVector256(ad + 2)));
-                    min3 = Fmadd(min3, Avx.ConvertToVector256Single(m3), Avx.Multiply(colDmin, Avx2.BroadcastScalarToVector256(ad + 3)));
+                    min0 = Fmadd<TFma>(min0, Avx.ConvertToVector256Single(m0), Avx.Multiply(colDmin, Avx2.BroadcastScalarToVector256(ad + 0)));
+                    min1 = Fmadd<TFma>(min1, Avx.ConvertToVector256Single(m1), Avx.Multiply(colDmin, Avx2.BroadcastScalarToVector256(ad + 1)));
+                    min2 = Fmadd<TFma>(min2, Avx.ConvertToVector256Single(m2), Avx.Multiply(colDmin, Avx2.BroadcastScalarToVector256(ad + 2)));
+                    min3 = Fmadd<TFma>(min3, Avx.ConvertToVector256Single(m3), Avx.Multiply(colDmin, Avx2.BroadcastScalarToVector256(ad + 3)));
                 }
 
                 Avx.Store(dst + (y * 4 + 0) * ldc + x * 8, Avx.Subtract(acc0, min0));

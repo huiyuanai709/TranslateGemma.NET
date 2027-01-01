@@ -5,11 +5,17 @@ namespace TranslateGemma.Kernels;
 /// </summary>
 internal static class RowWorkers
 {
+    /// <summary>
+    /// Decode dispatches about 137 short jobs per token. Spinning across the gap between two of them
+    /// (the wait yields, and gives up after a millisecond or so) is cheaper than a kernel sleep and wake.
+    /// </summary>
+    const int SpinCount = 2000;
+
     static readonly int WorkerCount = Math.Max(1, Environment.ProcessorCount);
     static readonly ManualResetEventSlim[] Ready = CreateEvents();
     static readonly Thread[] Threads = Start();
     static int KeepAlive => Threads.Length;
-    static readonly ManualResetEventSlim Done = new(false);
+    static readonly ManualResetEventSlim Done = new(false, SpinCount);
     static Action<int>? _job;
     static int _workers;
     static int _finished;
@@ -33,7 +39,7 @@ internal static class RowWorkers
     static ManualResetEventSlim[] CreateEvents()
     {
         var events = new ManualResetEventSlim[WorkerCount];
-        for (int i = 0; i < events.Length; i++) events[i] = new ManualResetEventSlim(false);
+        for (int i = 0; i < events.Length; i++) events[i] = new ManualResetEventSlim(false, SpinCount);
         return events;
     }
 
@@ -72,6 +78,37 @@ internal static class RowWorkers
                 Done.Wait();
             _job = null;
         }
+    }
+
+    /// <summary>Runs <paramref name="body"/> for every index, handing out one at a time.</summary>
+    public static void RunItems(int items, int minimum, Action<int> body)
+    {
+        int workers = items >= minimum ? Math.Min(WorkerCount, items) : 1;
+        if (workers <= 1)
+        {
+            for (int i = 0; i < items; i++) body(i);
+            return;
+        }
+
+        int cursor = 0;
+        Run(workers, _ =>
+        {
+            for (int i = Interlocked.Increment(ref cursor) - 1; i < items; i = Interlocked.Increment(ref cursor) - 1)
+                body(i);
+        });
+    }
+
+    /// <summary>Runs <paramref name="body"/> over one contiguous [start, end) range per worker.</summary>
+    public static void RunRanges(int items, int minimum, Action<int, int> body)
+    {
+        int workers = items >= minimum ? Math.Min(WorkerCount, items) : 1;
+        if (workers <= 1)
+        {
+            body(0, items);
+            return;
+        }
+
+        Run(workers, worker => body((int)((long)worker * items / workers), (int)((long)(worker + 1) * items / workers)));
     }
 
     static readonly object Gate = new();

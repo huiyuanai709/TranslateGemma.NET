@@ -1,6 +1,7 @@
 using System.IO.MemoryMappedFiles;
 using System.Runtime.InteropServices;
 using System.Text;
+using TranslateGemma.Kernels.Packed;
 
 namespace TranslateGemma.Gguf;
 
@@ -24,6 +25,9 @@ internal sealed class GgufTensor
     public required long[] Dimensions { get; init; }
     public required long DataOffset { get; init; }
     public required long ByteLength { get; init; }
+
+    /// <summary>Repacked copy for the panel kernels, created on first use and freed with the file.</summary>
+    public PackedPanel? Panel { get; set; }
 
     /// <summary>Innermost dimension (ggml ne[0]).</summary>
     public int RowsWidth => checked((int)Dimensions[0]);
@@ -206,6 +210,11 @@ internal sealed unsafe class GgufFile : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        foreach (GgufTensor tensor in Tensors.Values)
+        {
+            tensor.Panel?.Dispose();
+            tensor.Panel = null;
+        }
         _view.SafeMemoryMappedViewHandle.ReleasePointer();
         _view.Dispose();
         _mmf.Dispose();

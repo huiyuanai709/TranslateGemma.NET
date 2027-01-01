@@ -46,16 +46,18 @@ internal sealed class Gemma3Model : IDisposable
     readonly float[] _ropeCosFull;
     readonly float[] _ropeSinFull;
     readonly float[][] _attendScores;
+    readonly PromptCache _promptCache;
 
     public GemmaTokenizer Tokenizer => _tokenizer;
     public Gemma3Config Config => _cfg;
 
-    Gemma3Model(GgufFile file, Gemma3Config cfg, GemmaTokenizer tokenizer, int maxContext)
+    Gemma3Model(GgufFile file, Gemma3Config cfg, GemmaTokenizer tokenizer, int maxContext, int promptCacheEntries)
     {
         _file = file;
         _cfg = cfg;
         _tokenizer = tokenizer;
         _maxContext = maxContext;
+        _promptCache = new PromptCache(promptCacheEntries);
         _embedding = file.Require("token_embd.weight");
         if (_embedding.RowsWidth != cfg.EmbeddingLength)
             throw new TranslateGemmaException("Embedding width does not match gemma3.embedding_length.");
@@ -118,7 +120,7 @@ internal sealed class Gemma3Model : IDisposable
         }
     }
 
-    public static Gemma3Model Load(string path, int maxContext)
+    public static Gemma3Model Load(string path, int maxContext, int promptCacheEntries = 0)
     {
         GgufFile file = GgufFile.Open(path);
         try
@@ -127,7 +129,7 @@ internal sealed class Gemma3Model : IDisposable
             Gemma3Config cfg = Gemma3Config.FromGguf(file, tokenizer.VocabSize);
             if (maxContext < 8) maxContext = 8;
             if (maxContext > 8192) maxContext = 8192;
-            return new Gemma3Model(file, cfg, tokenizer, maxContext);
+            return new Gemma3Model(file, cfg, tokenizer, maxContext, promptCacheEntries);
         }
         catch
         {
@@ -136,20 +138,31 @@ internal sealed class Gemma3Model : IDisposable
         }
     }
 
-    public void ResetCache()
-    {
-        foreach (Layer layer in _layers) layer.Length = 0;
-    }
+    /// <summary>Prompt tokens of the last <see cref="Generate"/> call that came from the prompt cache.</summary>
+    public int ReusedPromptTokens { get; private set; }
+
+    public void ClearPromptCache() => _promptCache.Clear();
+
+    /// <summary>Logits of the last evaluated token.</summary>
+    internal ReadOnlySpan<float> Logits => _logits;
 
     /// <summary>Runs the prompt and returns greedy generated token ids, excluding the prompt.</summary>
-    public List<int> Generate(IReadOnlyList<int> prompt, int maxNewTokens, CancellationToken cancellationToken)
+    /// <param name="prompt">Prompt token ids.</param>
+    /// <param name="maxNewTokens">Maximum generated tokens.</param>
+    /// <param name="cancellationToken">Checked between layers and tokens.</param>
+    /// <param name="sharedPrefix">Leading prompt tokens that later prompts are likely to repeat; their K/V rows are kept.</param>
+    public List<int> Generate(IReadOnlyList<int> prompt, int maxNewTokens, CancellationToken cancellationToken, int sharedPrefix = 0)
     {
         if (prompt.Count == 0) throw new TranslateGemmaException("Prompt is empty.");
         if (prompt.Count + maxNewTokens > _maxContext)
             throw new TranslateGemmaException($"Prompt plus generation exceeds the context limit of {_maxContext} tokens.");
 
-        ResetCache();
-        Prefill(prompt, cancellationToken);
+        int reused = RestorePrefix(prompt);
+        Prefill(prompt, reused, cancellationToken);
+        ReusedPromptTokens = reused;
+        _promptCache.SetLive(prompt, prompt.Count);
+        if (_promptCache.ShouldStore(prompt, sharedPrefix))
+            _promptCache.Store(prompt, sharedPrefix, CopyCache(sharedPrefix));
 
         var generated = new List<int>();
         int position = prompt.Count;
@@ -166,13 +179,50 @@ internal sealed class Gemma3Model : IDisposable
         return generated;
     }
 
-    void Prefill(IReadOnlyList<int> prompt, CancellationToken cancellationToken)
+    /// <summary>
+    /// Puts the longest cached prefix of <paramref name="prompt"/> in the K/V cache and returns its length.
+    /// Only rows written by prefill are reused, because decode can round the same token differently.
+    /// </summary>
+    int RestorePrefix(IReadOnlyList<int> prompt)
     {
-        int m = prompt.Count;
+        // A one-token prefill takes the decode kernels on some CPUs, so at least two tokens stay.
+        int limit = prompt.Count - 2;
+        int length = _promptCache.Match(prompt, limit, out float[]? saved);
+        if (saved is not null)
+        {
+            int width = length * _cfg.KvWidth;
+            int stride = saved.Length / (2 * _layers.Length);
+            for (int i = 0; i < _layers.Length; i++)
+            {
+                saved.AsSpan(2 * i * stride, width).CopyTo(_layers[i].KeyCache);
+                saved.AsSpan((2 * i + 1) * stride, width).CopyTo(_layers[i].ValueCache);
+            }
+        }
+        // Later rows are about to be overwritten, and a cancelled prefill leaves them half done.
+        _promptCache.SetLive(prompt, length);
+        return length;
+    }
+
+    float[] CopyCache(int tokens)
+    {
+        int width = tokens * _cfg.KvWidth;
+        float[] copy = GC.AllocateUninitializedArray<float>(2 * _layers.Length * width);
+        for (int i = 0; i < _layers.Length; i++)
+        {
+            _layers[i].KeyCache.AsSpan(0, width).CopyTo(copy.AsSpan(2 * i * width));
+            _layers[i].ValueCache.AsSpan(0, width).CopyTo(copy.AsSpan((2 * i + 1) * width));
+        }
+        return copy;
+    }
+
+    /// <summary>Evaluates prompt tokens from <paramref name="start"/> on; batch row i is position start + i.</summary>
+    void Prefill(IReadOnlyList<int> prompt, int start, CancellationToken cancellationToken)
+    {
+        int m = prompt.Count - start;
         int hidden = _cfg.EmbeddingLength;
         for (int i = 0; i < m; i++)
         {
-            QuantMatMul.Embed(_file, _embedding, prompt[i], _hiddenBatch.AsSpan(i * hidden, hidden));
+            QuantMatMul.Embed(_file, _embedding, prompt[start + i], _hiddenBatch.AsSpan(i * hidden, hidden));
             SimdOps.Scale(_hiddenBatch.AsSpan(i * hidden, hidden), _cfg.EmbedScale);
         }
 
@@ -187,13 +237,13 @@ internal sealed class Gemma3Model : IDisposable
 
             ParallelTokens(m, i =>
             {
-                ApplyHeadNormAndRope(_queryBatch.AsSpan(i * _cfg.QueryWidth, _cfg.QueryWidth), layer.QNorm, _cfg.HeadCount, i, layer.Sliding);
-                ApplyHeadNormAndRope(_keyBatch.AsSpan(i * _cfg.KvWidth, _cfg.KvWidth), layer.KNorm, _cfg.HeadCountKv, i, layer.Sliding);
+                ApplyHeadNormAndRope(_queryBatch.AsSpan(i * _cfg.QueryWidth, _cfg.QueryWidth), layer.QNorm, _cfg.HeadCount, start + i, layer.Sliding);
+                ApplyHeadNormAndRope(_keyBatch.AsSpan(i * _cfg.KvWidth, _cfg.KvWidth), layer.KNorm, _cfg.HeadCountKv, start + i, layer.Sliding);
                 SimdOps.Scale(_queryBatch.AsSpan(i * _cfg.QueryWidth, _cfg.QueryWidth), _cfg.AttentionScale);
-                layer.Store(i, _keyBatch.AsSpan(i * _cfg.KvWidth, _cfg.KvWidth), _valueBatch.AsSpan(i * _cfg.KvWidth, _cfg.KvWidth));
+                layer.Store(start + i, _keyBatch.AsSpan(i * _cfg.KvWidth, _cfg.KvWidth), _valueBatch.AsSpan(i * _cfg.KvWidth, _cfg.KvWidth));
             });
 
-            AttendBatch(layer, m);
+            AttendBatch(layer, start, m);
 
             QuantMatMul.Mul(_file, layer.O, _attnBatch, m, _attnOutBatch);
             ParallelTokens(m, i =>
@@ -320,13 +370,13 @@ internal sealed class Gemma3Model : IDisposable
         });
     }
 
-    void AttendBatch(Layer layer, int tokens)
+    void AttendBatch(Layer layer, int start, int tokens)
     {
         int workers = tokens >= 8 ? Math.Min(RowWorkers.Count, tokens) : 1;
         if (workers <= 1)
         {
             for (int i = 0; i < tokens; i++)
-                Attend(layer, i, _queryBatch.AsSpan(i * _cfg.QueryWidth, _cfg.QueryWidth), _attnBatch.AsSpan(i * _cfg.QueryWidth, _cfg.QueryWidth), _scores);
+                Attend(layer, start + i, _queryBatch.AsSpan(i * _cfg.QueryWidth, _cfg.QueryWidth), _attnBatch.AsSpan(i * _cfg.QueryWidth, _cfg.QueryWidth), _scores);
             return;
         }
 
@@ -334,7 +384,7 @@ internal sealed class Gemma3Model : IDisposable
         {
             float[] scores = _attendScores[worker];
             for (int i = worker; i < tokens; i += workers)
-                Attend(layer, i, _queryBatch.AsSpan(i * _cfg.QueryWidth, _cfg.QueryWidth), _attnBatch.AsSpan(i * _cfg.QueryWidth, _cfg.QueryWidth), scores);
+                Attend(layer, start + i, _queryBatch.AsSpan(i * _cfg.QueryWidth, _cfg.QueryWidth), _attnBatch.AsSpan(i * _cfg.QueryWidth, _cfg.QueryWidth), scores);
         });
     }
 
@@ -382,7 +432,6 @@ internal sealed class Gemma3Model : IDisposable
         public required float[] KeyCache, ValueCache;
         public required bool Sliding;
         public required int KvWidth;
-        public int Length;
 
         public static Layer Load(GgufFile file, Gemma3Config cfg, int index, int maxContext)
         {
@@ -421,7 +470,6 @@ internal sealed class Gemma3Model : IDisposable
         {
             key.CopyTo(KeyCache.AsSpan(position * KvWidth, KvWidth));
             value.CopyTo(ValueCache.AsSpan(position * KvWidth, KvWidth));
-            Length = position + 1;
         }
 
         public ReadOnlySpan<float> KeyAt(int position, int kvHead, int dim)
