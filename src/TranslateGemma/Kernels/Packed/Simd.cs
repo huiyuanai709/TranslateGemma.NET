@@ -1,4 +1,5 @@
 // Adapted from sdcb/HyMT2Sharp (Apache-2.0): packed Q4_K/Q6_K panel layout and integer GEMM microkernels.
+using System.Runtime.CompilerServices;
 using System.Runtime.Intrinsics.Arm;
 using System.Runtime.Intrinsics.X86;
 
@@ -41,4 +42,16 @@ public static class Simd
     /// canonical AVX2 panel layouts — no separate repack variant exists.
     /// </summary>
     public static bool UsePanels => UseAvx512 || UseAvx2 || UseDp;
+
+    /// <summary>
+    /// How far ahead of a streamed weight row to prefetch. Issuing a few lines per block keeps
+    /// the line fill buffers busy; fetching a whole row at once overruns them and stalls the kernel.
+    /// </summary>
+    internal const int PrefetchDistance = 4096;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static unsafe void PrefetchAhead(byte* p, int lines)
+    {
+        for (int i = 0; i < lines; i++) Sse.Prefetch0(p + PrefetchDistance + i * 64);
+    }
 }

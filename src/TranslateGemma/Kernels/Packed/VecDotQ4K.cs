@@ -242,6 +242,7 @@ public static unsafe class VecDotQ4K
 
         for (int i = 0; i < nb; i++)
         {
+            Simd.PrefetchAhead((byte*)(x + i), 3);
             float d = y[i].D * HalfBits.ToSingle(x[i].D);
             float dmin = -y[i].D * HalfBits.ToSingle(x[i].Dmin);
             Q4K.UnpackScales(x[i].Scales, utmp);
@@ -292,6 +293,7 @@ public static unsafe class VecDotQ4K
 
         for (int i = 0; i < nb; i++)
         {
+            Simd.PrefetchAhead((byte*)(x + i), 3);
             float d = y[i].D * HalfBits.ToSingle(x[i].D);
             float dmin = -y[i].D * HalfBits.ToSingle(x[i].Dmin);
             Q4K.UnpackScales(x[i].Scales, utmp);

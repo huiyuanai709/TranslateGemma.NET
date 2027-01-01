@@ -232,30 +232,15 @@ internal static unsafe class PackedMatMul
         if (type == GgmlType.Q4_K)
         {
             BlockQ4K* rows = (BlockQ4K*)data;
-            long rowBytes = (long)nb * sizeof(BlockQ4K);
             for (int row = start; row < end; row++)
-            {
-                if (row + 1 < end) Prefetch(data + (row + 1) * rowBytes, rowBytes);
                 y[row] = VecDotQ4K.Dot(rows + row * nb, _gemvQ8, k);
-            }
         }
         else
         {
             BlockQ6K* rows = (BlockQ6K*)data;
-            long rowBytes = (long)nb * sizeof(BlockQ6K);
             for (int row = start; row < end; row++)
-            {
-                if (row + 1 < end) Prefetch(data + (row + 1) * rowBytes, rowBytes);
                 y[row] = Q6K.Dot(rows + row * nb, _gemvQ8, k);
-            }
         }
-    }
-
-    static void Prefetch(byte* row, long bytes)
-    {
-        if (!Sse.IsSupported) return;
-        for (long off = 0; off < bytes; off += 64)
-            Sse.Prefetch0(row + off);
     }
 
     static void RentGemvQ8(int k)

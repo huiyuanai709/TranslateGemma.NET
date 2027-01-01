@@ -336,6 +336,7 @@ public static unsafe class Q6K
 
         for (int i = 0; i < nb; i++)
         {
+            Simd.PrefetchAhead((byte*)(x + i), 4);
             float d = y[i].D * HalfBits.ToSingle(x[i].D);
             byte* q4 = x[i].Ql;
             byte* qh = x[i].Qh;
@@ -420,6 +421,7 @@ public static unsafe class Q6K
 
         for (int i = 0; i < nb; i++)
         {
+            Simd.PrefetchAhead((byte*)(x + i), 4);
             float d = y[i].D * HalfBits.ToSingle(x[i].D);
             byte* q4 = x[i].Ql;
             byte* qh = x[i].Qh;
